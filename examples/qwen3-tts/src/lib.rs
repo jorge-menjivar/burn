@@ -33,7 +33,7 @@ pub mod speech_tokenizer;
 pub mod transformer;
 
 use burn::nn::{LinearConfig, LinearLayout};
-use burn_store::burn_pack::Tensor as PackTensor;
+use burn_store::StoreTensor;
 use burn_store::{ModuleAdapter, ModuleContext};
 
 /// The configuration of every linear layer of this example: the weight keeps the column-major,
@@ -68,21 +68,22 @@ impl CheckpointAdapter {
 }
 
 impl ModuleAdapter for CheckpointAdapter {
-    fn adapt(&self, mut tensor: PackTensor, ctx: ModuleContext<'_>) -> PackTensor {
+    fn adapt(&self, mut tensor: StoreTensor, ctx: ModuleContext<'_>) -> StoreTensor {
         let Some(module_type) = ctx.module_type() else {
             return tensor;
         };
         if !Self::is_normalization_layer(module_type) {
             return tensor;
         }
-        let start = tensor.name.rfind('.').map_or(0, |dot| dot + 1);
-        let renamed = match &tensor.name[start..] {
+        let name = tensor.name();
+        let start = name.rfind('.').map_or(0, |dot| dot + 1);
+        let renamed = match &name[start..] {
             "weight" => "gamma",
             "bias" => "beta",
             _ => return tensor,
         };
-        tensor.name.truncate(start);
-        tensor.name.push_str(renamed);
+        let renamed = format!("{}{renamed}", &name[..start]);
+        tensor.set_name(renamed);
         tensor
     }
 

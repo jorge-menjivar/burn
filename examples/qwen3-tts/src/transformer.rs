@@ -19,7 +19,7 @@ use burn::module::Param;
 use burn::nn::{Linear, RmsNorm, RmsNormConfig};
 use burn::prelude::*;
 use burn::tensor::module::attention;
-use burn::tensor::ops::AttentionModuleOptions;
+use burn::tensor::ops::{AttentionModuleOptions, CausalAlignment};
 use burn::tensor::{DType, IndexingUpdateOp};
 
 use crate::config::Activation;
@@ -529,8 +529,10 @@ impl Attention {
                 scale: None,
                 softcap: None,
                 is_causal: mask.is_none(),
+                causal_alignment: CausalAlignment::BottomRight,
+                sliding_window: None,
             };
-            attention(q, k, v, mask.cloned(), None, options)
+            attention(q, k, v, mask.cloned(), None, None, options)
                 .swap_dims(1, 2)
                 .reshape([b, l, self.num_heads * self.head_dim])
         };
