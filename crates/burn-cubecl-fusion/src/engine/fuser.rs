@@ -84,12 +84,9 @@ impl TraceOperationFuser {
     }
 }
 
-impl OperationFuser<FuseTrace> for TraceOperationFuser {
-    fn fuse(&mut self, op: &OperationIr) {
-        if let FuserStatus::Closed = self.status {
-            return;
-        }
-
+impl TraceOperationFuser {
+    /// Fuses `op`, or closes the fuser when it rejects it.
+    fn fuse_or_close(&mut self, op: &OperationIr) {
         // Capture state before the fuse attempt so we can log a useful reason
         // if the fuser closes on this op.
         let prev_num_ops = self.num_ops;
@@ -172,6 +169,24 @@ impl OperationFuser<FuseTrace> for TraceOperationFuser {
         self.status = FuserStatus::Open;
         self.scoring.register(op);
         self.num_ops += 1;
+    }
+}
+
+impl OperationFuser<FuseTrace> for TraceOperationFuser {
+    fn fuse(&mut self, op: &OperationIr) {
+        if let FuserStatus::Closed = self.status {
+            return;
+        }
+
+        // The reference output shape may be widened while checking an operation's output, before
+        // the operation itself is accepted. A rejected operation must not leave that behind: the
+        // trace would then be built for a shape only the rejected operation defines, and a plan
+        // caching it is refused for naming a relative shape the stream never assigned.
+        let prev_output_shape = self.current_output_shape.clone();
+        self.fuse_or_close(op);
+        if let FuserStatus::Closed = self.status {
+            self.current_output_shape = prev_output_shape;
+        }
     }
 
     fn finish(&mut self) -> FuseTrace {
