@@ -1,0 +1,36 @@
+[package]
+authors = ["Jorge Menjivar <jorge@menjivar.ai>"]
+categories = ["science", "no-std", "embedded", "wasm"]
+description = "GGUF k-quant weights (Q4_K and Q6_K) kept as blocks on the GPU, and the kernels that compute with them."
+edition.workspace = true
+keywords = ["deep-learning", "machine-learning", "quantization", "gguf"]
+license.workspace = true
+name = "burn-kquant"
+publish = false
+readme.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Each GPU backend: the kernels run on its CubeCL runtime, through a backend extension. A build
+# enabling one of Burn's own GPU backends must enable the same feature here.
+cuda = ["burn/cuda", "gpu"]
+metal = ["burn/metal", "gpu"]
+rocm = ["burn/rocm", "gpu"]
+vulkan = ["burn/vulkan", "gpu"]
+wgpu = ["burn/wgpu", "gpu"]
+gpu = ["burn/cubecl", "burn/extension", "burn/fusion", "dep:burn-cubecl", "dep:cubecl"]
+# The CPU backend, for the host functions and tests; the kernels are not offered on it.
+flex = ["burn/flex"]
+
+[dependencies]
+burn = { workspace = true, features = ["std"] }
+burn-cubecl = { workspace = true, optional = true, features = ["default"] }
+cubecl = { workspace = true, optional = true }
+half = { workspace = true }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["std", "flex"] }
