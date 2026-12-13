@@ -181,6 +181,41 @@ mod cube {
         assert_eq!(inplace_alias_count(), captured);
     }
 
+    /// A reduction captures as a graph. The arrival counters its workspace starts from are zeroed
+    /// by a launch rather than written from the host, which a software graph cannot record: a
+    /// softmax, its reductions fused or not, and an argmax, as a decode step runs them.
+    #[test]
+    #[serial]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "wgpu"
+    ))]
+    fn a_reduction_captures_as_a_graph() {
+        let device = Device::default();
+        let values: Vec<f32> = (0..2 * 4 * 64).map(|i| (i as f32 * 0.37).sin()).collect();
+        let scores = TestTensor::<1>::from_data(values.as_slice(), &device).reshape([2, 4, 64]);
+        let work = || {
+            let probs = burn_tensor::activation::softmax(scores.clone(), 2);
+            let best = scores.clone().argmax(2);
+            (probs, best)
+        };
+        let (probs, best) = work();
+        let (probs, best) = (probs.into_data(), best.into_data());
+
+        let mut graph = burn_tensor::capture(&device, work);
+        assert!(graph.is_hardware(), "{:?}", graph.capture_error());
+        for _ in 0..2 {
+            // Safety: see `capture_replay_matches_eager`.
+            let (replayed_probs, replayed_best) = unsafe { graph.replay() }.clone();
+            replayed_probs
+                .into_data()
+                .assert_approx_eq::<FloatElem>(&probs, Tolerance::default());
+            assert_eq!(replayed_best.into_data(), best);
+        }
+    }
+
     /// A rejected capture reports the error and returns the output of the eager rerun.
     #[test]
     #[serial]
