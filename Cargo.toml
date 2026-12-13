@@ -234,14 +234,15 @@ cubek = { git = "https://github.com/tracel-ai/cubek", default-features = false, 
 # cubek = { version = "=0.4.0-pre.3", default-features = false }
 
 ### The fork's cubecl: the compilation cache on by default and runtime fixes (partial batches,
-### lazily coalescing pages, empty allocations, relaxed graph capture), rebased on main. ###
+### lazily coalescing pages, empty allocations, relaxed graph capture, control flags a pass has
+### erased), rebased on main. ###
 # Replaces the git source everywhere, including for cubek, so that only one cubecl gets built.
 [patch."https://github.com/tracel-ai/cubecl"]
-cubecl = { git = "https://github.com/jorge-menjivar/cubecl", rev = "05b59bd2c31d43c8f59c5f93f218645d7d8c7453" }
-cubecl-common = { git = "https://github.com/jorge-menjivar/cubecl", rev = "05b59bd2c31d43c8f59c5f93f218645d7d8c7453" }
-cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "05b59bd2c31d43c8f59c5f93f218645d7d8c7453" }
-cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "05b59bd2c31d43c8f59c5f93f218645d7d8c7453" }
-cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "05b59bd2c31d43c8f59c5f93f218645d7d8c7453" }
+cubecl = { git = "https://github.com/jorge-menjivar/cubecl", rev = "be40a24e15bbbd347c1c588f3b5abc8a4b68708f" }
+cubecl-common = { git = "https://github.com/jorge-menjivar/cubecl", rev = "be40a24e15bbbd347c1c588f3b5abc8a4b68708f" }
+cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "be40a24e15bbbd347c1c588f3b5abc8a4b68708f" }
+cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "be40a24e15bbbd347c1c588f3b5abc8a4b68708f" }
+cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "be40a24e15bbbd347c1c588f3b5abc8a4b68708f" }
 
 [profile.dev]
 debug = 1 # Speed up compilation time and not necessary.

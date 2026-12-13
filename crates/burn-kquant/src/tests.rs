@@ -1,0 +1,347 @@
+use super::*;
+
+/// A seeded xorshift, for bytes that are the same every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn byte(&mut self) -> u8 {
+        self.next().to_le_bytes()[3]
+    }
+}
+
+fn half_bytes(value: f32) -> [u8; 2] {
+    f16::from_f32(value).to_le_bytes()
+}
+
+/// A Q4_K block written field by field: `scales[i]` and `mins[i]` are the six-bit scale and
+/// minimum of sub-block `i`, `quants[k]` the four-bit value of element `k`.
+fn q4k_bytes(d: f32, dmin: f32, scales: [u8; 8], mins: [u8; 8], quants: &[u8]) -> Vec<u8> {
+    let mut packed = [0u8; 12];
+    for j in 0..8 {
+        let (sc, m) = (scales[j], mins[j]);
+        if j < 4 {
+            packed[j] |= sc & 63;
+            packed[j + 4] |= m & 63;
+        } else {
+            packed[j + 4] |= (sc & 0xF) | ((m & 0xF) << 4);
+            packed[j - 4] |= (sc >> 4) << 6;
+            packed[j] |= (m >> 4) << 6;
+        }
+    }
+    let mut qs = [0u8; 128];
+    for (k, &q) in quants.iter().enumerate() {
+        let (run, within) = (k / 64, k % 64);
+        let byte = &mut qs[32 * run + within % 32];
+        *byte |= if within < 32 { q & 0xF } else { (q & 0xF) << 4 };
+    }
+    let mut block = Vec::with_capacity(144);
+    block.extend(half_bytes(d));
+    block.extend(half_bytes(dmin));
+    block.extend(packed);
+    block.extend(qs);
+    block
+}
+
+/// A Q6_K block written field by field: `scales[i]` is the signed scale of sub-block `i`,
+/// `quants[k]` the six-bit value of element `k`.
+fn q6k_bytes(d: f32, scales: [i8; 16], quants: &[u8]) -> Vec<u8> {
+    let mut ql = [0u8; 128];
+    let mut qh = [0u8; 64];
+    for (k, &q) in quants.iter().enumerate() {
+        let (half, within) = (k / 128, k % 128);
+        let (quarter, l) = (within / 32, within % 32);
+        let low = &mut ql[64 * half + l + if quarter % 2 == 1 { 32 } else { 0 }];
+        *low |= if quarter < 2 { q & 0xF } else { (q & 0xF) << 4 };
+        qh[32 * half + l] |= ((q >> 4) & 3) << (2 * quarter);
+    }
+    let mut block = Vec::with_capacity(210);
+    block.extend(ql);
+    block.extend(qh);
+    block.extend(scales.map(i8::to_le_bytes).concat());
+    block.extend(half_bytes(d));
+    block
+}
+
+fn q4k_matrix(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+    (0..blocks)
+        .flat_map(|_| {
+            let scales = core::array::from_fn(|_| rng.byte() & 63);
+            let mins = core::array::from_fn(|_| rng.byte() & 63);
+            let quants: Vec<u8> = (0..QK_K).map(|_| rng.byte() & 0xF).collect();
+            let d = f32::from(rng.byte()) / 4096.0;
+            let dmin = f32::from(rng.byte()) / 8192.0;
+            q4k_bytes(d, dmin, scales, mins, &quants)
+        })
+        .collect()
+}
+
+fn q6k_matrix(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+    (0..blocks)
+        .flat_map(|_| {
+            let scales = core::array::from_fn(|_| rng.byte().cast_signed());
+            let quants: Vec<u8> = (0..QK_K).map(|_| rng.byte() & 63).collect();
+            q6k_bytes(f32::from(rng.byte()) / 65536.0, scales, &quants)
+        })
+        .collect()
+}
+
+fn matrix(rng: &mut Rng, kind: BlockKind, blocks: usize) -> Vec<u8> {
+    match kind {
+        BlockKind::Q4K => q4k_matrix(rng, blocks),
+        BlockKind::Q6K => q6k_matrix(rng, blocks),
+    }
+}
+
+/// The repacked words unpacked on the host, value by value, as the kernels unpack them: 32 lanes
+/// to a block, each taking the words its lane reads on the GPU.
+fn unpack(kind: BlockKind, words: &[u32]) -> Vec<f32> {
+    let byte = |w: u32, b: usize| w.to_le_bytes()[b];
+    let mut out = Vec::with_capacity(words.len() / kind.words() * QK_K);
+    for block in words.chunks_exact(kind.words()) {
+        let mut values = [0f32; QK_K];
+        match kind {
+            BlockKind::Q4K => {
+                let (d, dmin) = (f32::from_bits(block[0]), f32::from_bits(block[1]));
+                for lane in 0..32 {
+                    let (j, l0) = (lane / 8, (lane % 8) * 4);
+                    let sc = |i: usize| f32::from(byte(block[2 + i / 4], i % 4));
+                    let m = |i: usize| f32::from(byte(block[4 + i / 4], i % 4));
+                    let q = block[6 + lane];
+                    for b in 0..4 {
+                        let (lo, hi) = (f32::from(byte(q, b) & 0xF), f32::from(byte(q, b) >> 4));
+                        values[64 * j + l0 + b] = d * sc(2 * j) * lo - dmin * m(2 * j);
+                        values[64 * j + 32 + l0 + b] = d * sc(2 * j + 1) * hi - dmin * m(2 * j + 1);
+                    }
+                }
+            }
+            BlockKind::Q6K => {
+                let d = f32::from_bits(block[52]);
+                for lane in 0..32 {
+                    let (n, part, l0) = (lane / 16, (lane % 16) / 8, (lane % 8) * 4);
+                    let ql = block[16 * n + 8 * part + l0 / 4];
+                    let qh = block[32 + 8 * n + l0 / 4];
+                    let is_lo = 8 * n + l0 / 16 + 2 * part;
+                    let scale = |i: usize| f32::from(byte(block[48 + i / 4], i % 4).cast_signed());
+                    let at = 128 * n + l0 + 32 * part;
+                    for b in 0..4 {
+                        let (qb, hb) = (byte(ql, b), byte(qh, b));
+                        let lo = (qb & 0xF) | (((hb >> (2 * part)) & 3) << 4);
+                        let hi = (qb >> 4) | (((hb >> (4 + 2 * part)) & 3) << 4);
+                        values[at + b] = d * scale(is_lo) * (f32::from(lo) - 32.0);
+                        values[at + 64 + b] = d * scale(is_lo + 4) * (f32::from(hi) - 32.0);
+                    }
+                }
+            }
+        }
+        out.extend(values);
+    }
+    out
+}
+
+/// Every element of a Q4_K block is its sub-block's scale times its value, less its sub-block's
+/// minimum, in the order ggml lays them out.
+#[test]
+fn a_q4k_block_is_scale_times_value_less_min() {
+    let mut rng = Rng(0x0123_4567_89ab_cdef);
+    let scales: [u8; 8] = core::array::from_fn(|_| rng.byte() & 63);
+    let mins: [u8; 8] = core::array::from_fn(|_| rng.byte() & 63);
+    let quants: Vec<u8> = (0..QK_K).map(|_| rng.byte() & 0xF).collect();
+    // Both stored in f16, which 0.0125 is not.
+    let d = f16::from_f32(0.012_5).to_f32();
+    let dmin = 0.003_906_25;
+    let out = dequantize(BlockKind::Q4K, &q4k_bytes(d, dmin, scales, mins, &quants));
+    for (k, value) in out.iter().enumerate() {
+        let sub = k / 32;
+        let expected =
+            d * f32::from(scales[sub]) * f32::from(quants[k]) - dmin * f32::from(mins[sub]);
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "{k}: {value} against {expected}"
+        );
+    }
+}
+
+/// Every element of a Q6_K block is its sub-block's signed scale times its value less 32.
+#[test]
+fn a_q6k_block_is_signed_scale_times_value() {
+    let mut rng = Rng(0xfedc_ba98_7654_3210);
+    let scales: [i8; 16] = core::array::from_fn(|_| rng.byte().cast_signed());
+    let quants: Vec<u8> = (0..QK_K).map(|_| rng.byte() & 63).collect();
+    let d = 0.000_976_562_5;
+    let out = dequantize(BlockKind::Q6K, &q6k_bytes(d, scales, &quants));
+    for (k, value) in out.iter().enumerate() {
+        let expected = d * f32::from(scales[k / 16]) * f32::from(i16::from(quants[k]) - 32);
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "{k}: {value} against {expected}"
+        );
+    }
+}
+
+/// The repacked words unpack to what the file's blocks dequantize to, and name their kind.
+#[test]
+fn repacked_blocks_unpack_as_the_file_dequantizes() {
+    let mut rng = Rng(0x005e_ed0f_b10c);
+    for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+        let bytes = matrix(&mut rng, kind, 6);
+        let want = dequantize(kind, &bytes);
+        let words = repack(kind, &bytes);
+        assert_eq!(words.len(), 6 * kind.words());
+        assert_eq!(BlockKind::of(words.len(), 3, 2 * QK_K), kind);
+        let got = unpack(kind, &words);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() <= 1e-6 * w.abs().max(1.0),
+                "{kind:?} {i}: {g} {w}"
+            );
+        }
+    }
+}
+
+/// GGUF names the two kinds by their GGML type ids.
+#[test]
+fn ggml_type_ids_name_the_kinds() {
+    assert_eq!(BlockKind::from_ggml_type(12), Some(BlockKind::Q4K));
+    assert_eq!(BlockKind::from_ggml_type(14), Some(BlockKind::Q6K));
+    assert_eq!(BlockKind::from_ggml_type(1), None);
+}
+
+/// Words of no k-quant matrix of the shape are refused.
+#[test]
+#[should_panic(expected = "no k-quant matrix")]
+fn words_of_another_shape_are_refused() {
+    BlockKind::of(38 * 6 + 1, 3, 2 * QK_K);
+}
+
+#[cfg(feature = "gpu")]
+mod gpu {
+    use super::*;
+
+    fn device() -> Device {
+        let device = Device::default();
+        assert!(
+            available(&device),
+            "the default device runs no k-quant kernels"
+        );
+        device
+    }
+
+    fn values(tensor: Tensor<2>) -> Vec<f32> {
+        tensor
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap()
+    }
+
+    /// Every kernel agrees with the host's unpacking: the rows exactly, the product to rounding.
+    #[test]
+    fn the_kernels_agree_with_the_host() {
+        let device = device();
+        let mut rng = Rng(0xfeed_beef);
+        let (n, k) = (37, 3 * QK_K);
+        for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+            let words = repack(kind, &matrix(&mut rng, kind, n * k / QK_K));
+            let matrix = unpack(kind, &words);
+            let len = words.len();
+            let blocks =
+                Tensor::<1, Int>::from_data(TensorData::new(words, [len]), (&device, DType::U32));
+
+            let ids = [5u32, 0, 36, 5];
+            let ids_tensor = Tensor::<1, Int>::from_data(
+                TensorData::new(ids.to_vec(), [4]),
+                (&device, DType::U32),
+            );
+            let rows = values(dequantize_rows(
+                blocks.clone(),
+                ids_tensor,
+                n,
+                k,
+                DType::F32,
+            ));
+            for (i, &id) in ids.iter().enumerate() {
+                let id = id as usize;
+                assert_eq!(
+                    &rows[i * k..(i + 1) * k],
+                    &matrix[id * k..(id + 1) * k],
+                    "{kind:?} row {id}"
+                );
+            }
+            let all = values(dequantize_all(blocks.clone(), n, k, DType::F32));
+            assert_eq!(all, matrix, "{kind:?} whole matrix");
+
+            let x: Vec<f32> = (0..k)
+                .map(|_| f32::from(rng.byte()) / 128.0 - 1.0)
+                .collect();
+            let xs = Tensor::<2>::from_data(TensorData::new(x.clone(), [1, k]), &device);
+            let got = values(matvec(xs, blocks, n));
+            for row in 0..n {
+                let want: f32 = matrix[row * k..(row + 1) * k]
+                    .iter()
+                    .zip(&x)
+                    .map(|(w, x)| w * x)
+                    .sum();
+                assert!(
+                    (got[row] - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    "{kind:?} row {row}: {} {want}",
+                    got[row]
+                );
+            }
+        }
+    }
+
+    /// The modules compute what dense weights of the dequantized values compute: a layer over
+    /// one row and over several, and an embedding.
+    #[test]
+    fn the_modules_compute_what_dense_weights_do() {
+        let device = device();
+        let mut rng = Rng(0x0dd_ba11);
+        let (d_output, d_input) = (40, 2 * QK_K);
+        for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+            let bytes = matrix(&mut rng, kind, d_output * d_input / QK_K);
+            let dense = Tensor::<2>::from_data(
+                TensorData::new(dequantize(kind, &bytes), [d_output, d_input]),
+                &device,
+            );
+            let linear = KQuantLinear::from_gguf(kind, &bytes, d_output, d_input, &device);
+            for rows in [1, 5] {
+                let x: Vec<f32> = (0..rows * d_input)
+                    .map(|_| f32::from(rng.byte()) / 128.0 - 1.0)
+                    .collect();
+                let xs = Tensor::<3>::from_data(TensorData::new(x, [1, rows, d_input]), &device);
+                let want = values(
+                    xs.clone()
+                        .matmul(dense.clone().transpose().unsqueeze())
+                        .reshape([rows, d_output]),
+                );
+                let got = values(linear.forward(xs).reshape([rows, d_output]));
+                let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= 1e-4 * scale,
+                        "{kind:?} {rows} rows, {i}: {g} {w}"
+                    );
+                }
+            }
+
+            let embedding =
+                KQuantEmbedding::from_gguf(kind, &bytes, d_output, d_input, DType::F32, &device);
+            let ids =
+                Tensor::<2, Int>::from_data(TensorData::new(vec![3i64, 39, 3], [1, 3]), &device);
+            let got = values(embedding.forward(ids).reshape([3, d_input]));
+            let want = values(
+                dense
+                    .clone()
+                    .select(0, Tensor::<1, Int>::from_data([3i64, 39, 3], &device)),
+            );
+            assert_eq!(got, want, "{kind:?} embedding");
+        }
+    }
+}
