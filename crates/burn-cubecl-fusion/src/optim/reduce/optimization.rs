@@ -21,9 +21,9 @@ use burn_backend::cubecl::dtype_to_storage_type;
 use burn_fusion::stream::Context;
 use burn_ir::ReduceDimOpIr;
 use cubecl::{
-    bytes::Bytes,
+    CubeDim, calculate_cube_count_elemwise,
     client::Client,
-    prelude::TensorBinding,
+    prelude::*,
     tile::{Geometry, launch::Decline},
 };
 use cubek::microkernel::reduce::ReduceOperation;
@@ -458,7 +458,34 @@ fn reduce_workspace(
     ReduceWorkspace {
         partials: client.empty(at_least_one(bytes.partials_bytes)),
         partial_indices: client.empty(at_least_one(bytes.partial_indices_bytes)),
-        arrivals: client.create(Bytes::from_elems(vec![0u32; counters])),
+        arrivals: zeroed_counters(client, counters),
+    }
+}
+
+/// `count` `u32` counters, zeroed by a kernel rather than uploaded: a graph capture records
+/// launches only, and on wgpu and Metal it refuses a host write, which would keep every fused
+/// reduction out of a graph.
+fn zeroed_counters(client: &Client, count: usize) -> cubecl::server::Handle {
+    let counters = client.empty(count * size_of::<u32>());
+    let cube_dim = CubeDim::new(client, count);
+    let cube_count = calculate_cube_count_elemwise(client, count, cube_dim);
+    // Safety: the buffer holds `count` counters, and the kernel writes only those in bounds.
+    unsafe {
+        zero_counters::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(counters.clone(), count),
+        );
+    }
+    counters
+}
+
+/// Writes zero to every counter of `counters`, one unit a counter.
+#[cube(launch_unchecked)]
+fn zero_counters(counters: &mut [u32]) {
+    if ABSOLUTE_POS < counters.len() {
+        counters[ABSOLUTE_POS] = 0u32;
     }
 }
 
