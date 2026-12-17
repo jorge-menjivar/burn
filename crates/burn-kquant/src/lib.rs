@@ -5,9 +5,10 @@
 //! and every decode step reads all of it. This crate keeps the blocks instead:
 //!
 //! - [`KQuantLinear`] multiplies by a matrix of blocks. One row of activations, a decode step,
-//!   reads each block once and unpacks it in registers. More rows, a prefill, unpack the matrix
-//!   into the activations' type and run the tuned matmul over it, so prompts run at the speed of
-//!   dense weights.
+//!   reads each block once and unpacks it in registers ([`matvec`]). More rows, a prefill, run
+//!   cubek's product by k-quant blocks ([`matmul`]), which decodes the blocks a stage at a time
+//!   into shared memory beside the activations, rather than unpacking the whole matrix into the
+//!   activations' type on every call.
 //! - [`KQuantEmbedding`] looks its tokens up in a table of blocks, unpacking only their rows.
 //! - [`norm_rope`] normalizes and rotates the query and key heads of a Qwen3 layer in one kernel,
 //!   cubek's rotary embedding routine with its RMS norm stage. Burn's `rotary_encoding` op has no
@@ -40,6 +41,8 @@ pub mod gguf;
 #[cfg(feature = "loader")]
 pub mod loader;
 mod quantize;
+#[cfg(feature = "gpu")]
+mod tune;
 
 use burn::module::{Module, Param, ParamId};
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
@@ -267,6 +270,20 @@ fn matvec_width([rows, width]: [usize; 2], words: usize, n: usize, gated: bool) 
     k
 }
 
+/// The `k` of a product of `x` (m, k) by `words` repacked words holding `n` rows of `k` values.
+///
+/// # Panics
+///
+/// If `k` is no whole number of blocks, or `words` are no k-quant matrix of `n × k`.
+fn matmul_width([_, k]: [usize; 2], words: usize, n: usize) -> usize {
+    assert!(
+        k > 0 && k.is_multiple_of(QK_K),
+        "a k-quant product takes rows of whole {QK_K}-value blocks, not of {k} values"
+    );
+    BlockKind::of(words, n, k);
+    k
+}
+
 /// A `rows × cols` matrix's repacked words as a one-dimensional `u32` tensor on `device`.
 fn words_tensor(words: Vec<u32>, device: &Device) -> Tensor<1, Int> {
     let len = words.len();
@@ -331,11 +348,7 @@ impl KQuantLinear {
         let out = if rows == 1 {
             matvec(xs, self.blocks.val(), self.d_output)
         } else {
-            // The whole matrix, unpacked into a temporary the tuned matmul reads as it reads a
-            // dense weight.
-            let dtype = xs.dtype();
-            let weight = dequantize_all(self.blocks.val(), self.d_output, self.d_input, dtype);
-            xs.matmul(weight.transpose())
+            matmul(xs, self.blocks.val(), self.d_output)
         };
         let mut shape = dims;
         shape[D - 1] = self.d_output;
@@ -449,6 +462,23 @@ mod gpu_api {
     pub fn matvec_gated(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
         crate::matvec_width(x.dims(), blocks.dims()[0], n, true);
         crate::gpu::matvec(x, blocks, n, true)
+    }
+
+    /// `x` (m, k) times the transpose of `blocks`, repacked words holding an `n × k` matrix:
+    /// (m, n), in `x`'s type, accumulated in f32. Cubek's product by k-quant blocks, tuned for
+    /// `m`: the blocks decoded a stage at a time beside the activations, never unpacked whole.
+    /// Up to 8 rows, where that is the faster, and where the routine does not take the operands
+    /// (`n` no multiple of four), the blocks are unpacked into `x`'s type and multiplied by
+    /// Burn's matmul instead.
+    ///
+    /// One row is [`matvec`]'s, which reads every block once and is faster there.
+    ///
+    /// # Panics
+    ///
+    /// If `x` is not rows of whole blocks, or `blocks` are no k-quant matrix of `n × k`.
+    pub fn matmul(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+        crate::matmul_width(x.dims(), blocks.dims()[0], n);
+        crate::gpu::matmul(x, blocks, n)
     }
 
     /// Rows `ids` of `blocks`, repacked words holding an `n × k` matrix, unpacked into `dtype`:
@@ -572,6 +602,12 @@ mod gpu_api {
     /// [`matvec`] of `silu(gate) * up`. Without a GPU backend feature: panics.
     pub fn matvec_gated(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
         crate::matvec_width(x.dims(), blocks.dims()[0], n, true);
+        panic!("{NO_KERNELS}")
+    }
+
+    /// `x` (m, k) times the transpose of `blocks`. Without a GPU backend feature: panics.
+    pub fn matmul(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+        crate::matmul_width(x.dims(), blocks.dims()[0], n);
         panic!("{NO_KERNELS}")
     }
 
