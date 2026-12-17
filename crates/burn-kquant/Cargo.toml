@@ -25,6 +25,9 @@ wgpu = ["burn/wgpu", "gpu"]
 gpu = ["burn/cubecl", "burn/extension", "burn/fusion", "dep:burn-cubecl", "dep:cubecl", "dep:cubek"]
 # The CPU backend, for the host functions and tests; the kernels are not offered on it.
 flex = ["burn/flex"]
+# Blocks made at load from a checkpoint's f16, bf16 or f32 safetensors: the Q4_K_M placement, a
+# safetensors reader, a parallel quantizer and a cache of the blocks (`loader`).
+loader = ["dep:serde_json", "dep:log"]
 
 [dependencies]
 burn = { workspace = true, features = ["std"] }
@@ -33,6 +36,8 @@ cubecl = { workspace = true, optional = true }
 # The rotary embedding routine with its RMS norm stage, which `kq_norm_rope` launches.
 cubek = { workspace = true, optional = true, features = ["rope"] }
 half = { workspace = true }
+log = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
 burn = { workspace = true, features = ["std", "flex"] }
