@@ -19,6 +19,9 @@
 //! llama.cpp's reference Q4_K and Q6_K quantizer, on the host, into the bytes a GGUF holds. With
 //! the `loader` feature, `loader` makes them as a model is built from its safetensors, with
 //! llama.cpp's Q4_K_M placement, on every core, and keeps them in a cache for the next load.
+//! A model published as a GGUF needs none of that: with the `gguf` feature, `gguf` reads its
+//! blocks as the file places them, and its other tensors dequantized, from the text model and
+//! its `mmproj` alike.
 //!
 //! The blocks are repacked once, as they are read ([`repack`]): their f16 scales become f32 and
 //! Q4_K's six-bit scales and minimums a byte each, so every block takes a whole number of 32-bit
@@ -32,6 +35,8 @@
 
 #[cfg(feature = "gpu")]
 mod gpu;
+#[cfg(feature = "gguf")]
+pub mod gguf;
 #[cfg(feature = "loader")]
 pub mod loader;
 mod quantize;
