@@ -5,10 +5,12 @@ use burn_dispatch::{Dispatch, DispatchDevice};
 /// A captured computation.
 ///
 /// [`capture`] records a closure and runs it once; [`replay`](Graph::replay) then re-runs it
-/// as a single dispatch on backends with hardware graph support (CUDA/HIP —
-/// collapsing hundreds of kernel launches into one), or simply re-executes the
-/// closure everywhere else. The API is identical either way; only the speed
-/// differs.
+/// as a single dispatch on backends with hardware graph support (CUDA/HIP/Metal —
+/// collapsing hundreds of kernel launches into one), re-encodes the recorded
+/// launches from prebuilt state on wgpu and CPU, or simply re-executes the closure
+/// everywhere else. Both recorded replays count as hardware ones for
+/// [`is_hardware`](Graph::is_hardware): only the last re-runs the closure. The API
+/// is identical either way; only the speed differs.
 ///
 /// The recorded graph replays against the exact device buffers used during
 /// capture, so the closure must read its inputs from, and write its outputs to,
@@ -146,6 +148,11 @@ where
     /// buffers first. On the fallback path it re-executes the closure. The
     /// returned reference is the output produced during capture (whose buffer
     /// the replay just overwrote), or the fresh output on the fallback path.
+    ///
+    /// A replay writes only the buffers the closure touched and the memory its
+    /// intermediates used, which the device never hands to a tensor made outside a
+    /// capture: a tensor created between replays, a fresh upload of the next step's
+    /// inputs say, keeps its values through every later replay.
     ///
     /// # Safety
     ///
