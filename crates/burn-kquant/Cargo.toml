@@ -28,6 +28,9 @@ flex = ["burn/flex"]
 # Blocks made at load from a checkpoint's f16, bf16 or f32 safetensors: the Q4_K_M placement, a
 # safetensors reader, a parallel quantizer and a cache of the blocks (`loader`).
 loader = ["dep:serde_json", "dep:log"]
+# Blocks and dense tensors read from published GGUF files, a text model and its `mmproj` as one,
+# with the file's own placement (`gguf`).
+gguf = []
 
 [dependencies]
 burn = { workspace = true, features = ["std"] }
