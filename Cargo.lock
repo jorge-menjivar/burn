@@ -1288,6 +1288,8 @@ dependencies = [
  "cubecl",
  "cubek",
  "half",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
