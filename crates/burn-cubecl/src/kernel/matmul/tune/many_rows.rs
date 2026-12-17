@@ -4,13 +4,15 @@ use super::packed_candidate::MatmulPackedTuneCandidate;
 use super::{floor, roofline};
 use crate::tune::Predictor;
 use cubek::matmul::kernels::{
-    CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, UnitRegistersMatmulRoutine,
+    CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, UnitRegistersMatmulRoutine,
 };
 
 /// The many-rows autotune's candidates on `hw`: the cube staged routine, the last-arrival hypercube
-/// routine and the unit routine, in that order; against a packed input the staged routine reading
-/// it as stored, in rows or in tiles, decoding it into its stages, the same with a packed
+/// routine, the cube staged register routine for a product no plane contracts with a matrix
+/// instruction, and the unit routine, in that order; against a packed input the staged routine
+/// reading it as stored, in rows or in tiles, decoding it into its stages, the same with a packed
 /// activation decoded first
 /// ([`launch_activation_decoded`](MatmulPackedTuneCandidate::launch_activation_decoded)), and the
 /// last-arrival routine reading it as stored, several cubes sharing each box along `K`.
@@ -51,6 +53,12 @@ pub(super) fn candidates(predictor: Predictor, groups: MatmulAutotuneGroups) -> 
         .identified(
             &microkernel,
             MatmulTuneCandidate::list(HypercubeLastArrivalMatmulRoutine, &predictor),
+            RoutineIdentity::new,
+            MatmulTuneCandidate::launch,
+        )
+        .identified(
+            &microkernel,
+            MatmulTuneCandidate::list(CubeStagedRegistersMatmulRoutine, &predictor),
             RoutineIdentity::new,
             MatmulTuneCandidate::launch,
         )

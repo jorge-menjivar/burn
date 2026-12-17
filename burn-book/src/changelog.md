@@ -560,6 +560,14 @@ Existing `BackendIr` implementations and imports continue to work.
 
 #### Matrix multiplication
 
+- On GPUs with no matrix instruction for a product's element, such as RDNA2 GPUs under Vulkan,
+  CubeCL matrix multiplications of many rows also race CubeK's cube staged register routine. It
+  stages each cube's tiles in shared memory and sums them in unit registers, where these products
+  previously fell to a routine that reads both operands from global memory.
+  ([CubeK #NNNN](https://github.com/tracel-ai/cubek/pull/NNNN),
+  [#NNNN](https://github.com/tracel-ai/burn/pull/NNNN))
+  [@jorge-menjivar](https://github.com/jorge-menjivar)
+
 - Prevent a worker stack overflow during CubeCL matmul autotuning in debug builds, including
   pipeline training. ([CubeK #1423](https://github.com/tracel-ai/cubek/pull/1423))
 
