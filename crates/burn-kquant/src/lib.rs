@@ -223,6 +223,31 @@ fn q6k_block(block: &[u8; 210], out: &mut [f32; QK_K]) {
     }
 }
 
+/// The `k` of a matvec of `x` (1, k), or (1, 2k) where `gated`, by `words` repacked words
+/// holding `n` rows of `k` values.
+///
+/// # Panics
+/// If `x` is not one row, a gated row is not two halves, `k` is no whole number of blocks, or
+/// `words` are no k-quant matrix of `n × k`.
+fn matvec_width([rows, width]: [usize; 2], words: usize, n: usize, gated: bool) -> usize {
+    assert_eq!(
+        rows, 1,
+        "a k-quant matvec takes one row of activations, not {rows}"
+    );
+    assert!(
+        !gated || width.is_multiple_of(2),
+        "a gated k-quant matvec takes a gate then an up projection of one width, not a row of \
+         {width} values"
+    );
+    let k = if gated { width / 2 } else { width };
+    assert!(
+        k > 0 && k.is_multiple_of(QK_K),
+        "a k-quant matvec takes rows of whole {QK_K}-value blocks, not of {k} values"
+    );
+    BlockKind::of(words, n, k);
+    k
+}
+
 /// A `rows × cols` matrix's repacked words as a one-dimensional `u32` tensor on `device`.
 fn words_tensor(words: Vec<u32>, device: &Device) -> Tensor<1, Int> {
     let len = words.len();
@@ -387,8 +412,24 @@ mod gpu_api {
 
     /// `x` (1, k) times the transpose of `blocks`, repacked words holding an `n × k` matrix:
     /// (1, n), in `x`'s type.
+    ///
+    /// # Panics
+    /// If `x` is not one row of whole blocks, or `blocks` are no k-quant matrix of `n × k`.
     pub fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
-        crate::gpu::matvec(x, blocks, n)
+        crate::matvec_width(x.dims(), blocks.dims()[0], n, false);
+        crate::gpu::matvec(x, blocks, n, false)
+    }
+
+    /// [`matvec`] of `silu(gate) * up`, given `x` (1, 2k), the gate then the up projection,
+    /// as Burn's fusion computes `silu` (through Burn's default `sigmoid`) and the product in
+    /// `x`'s type: one kernel, the product never written out.
+    ///
+    /// # Panics
+    /// If `x` is not one row of two halves of whole blocks, or `blocks` are no k-quant matrix
+    /// of `n × k`.
+    pub fn matvec_gated(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+        crate::matvec_width(x.dims(), blocks.dims()[0], n, true);
+        crate::gpu::matvec(x, blocks, n, true)
     }
 
     /// Rows `ids` of `blocks`, repacked words holding an `n × k` matrix, unpacked into `dtype`:
@@ -421,7 +462,14 @@ mod gpu_api {
     }
 
     /// `x` (1, k) times the transpose of `blocks`. Without a GPU backend feature: panics.
-    pub fn matvec(_x: Tensor<2>, _blocks: Tensor<1, Int>, _n: usize) -> Tensor<2> {
+    pub fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+        crate::matvec_width(x.dims(), blocks.dims()[0], n, false);
+        panic!("{NO_KERNELS}")
+    }
+
+    /// [`matvec`] of `silu(gate) * up`. Without a GPU backend feature: panics.
+    pub fn matvec_gated(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+        crate::matvec_width(x.dims(), blocks.dims()[0], n, true);
         panic!("{NO_KERNELS}")
     }
 

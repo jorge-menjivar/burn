@@ -12,8 +12,45 @@ use cubecl::{CubeCount, CubeDim};
 use crate::{BlockKind, QK_K};
 use kernels::{matvec_kernel, rows_kernel};
 
-/// Output rows one cube of [`matvec_kernel`] computes, 32 units each.
+/// Groups of 32 units in one cube of [`matvec_kernel`].
 const ROWS_PER_CUBE: u32 = 8;
+
+/// Output rows each 32 units of [`matvec_kernel`] compute, one after the other: two halve the
+/// cubes that stage `x`, and decode faster than one or four on an RDNA2 GPU.
+const MATVEC_ROWS: u32 = 2;
+
+/// The most blocks of `x` [`matvec_kernel`] stages at once, unrolled: a row of 4096 values.
+/// Longer rows are staged a part at a time, so that the kernel's code does not grow with them.
+const MAX_STAGED_SUPERS: u32 = 16;
+
+// A cube of [`matvec_kernel`] stages a block of `x` a whole number of values a unit.
+const _: () = assert!((QK_K as u32).is_multiple_of(32 * ROWS_PER_CUBE));
+
+/// Shared memory a cube of [`matvec_kernel`] takes for `staged` blocks of `x` at once: `x` in
+/// f32, the sums of its aligned fours for Q4_K, and a partial sum a unit for each of its rows.
+const fn matvec_shared_bytes(staged: u32, q6: bool) -> usize {
+    let staged = staged as usize;
+    let fours = if q6 { 1 } else { staged * QK_K / 4 };
+    4 * (staged * QK_K + fours + (32 * ROWS_PER_CUBE * MATVEC_ROWS) as usize)
+}
+
+/// How many of a row's `supers` blocks [`matvec_kernel`] stages at once with `shared` bytes of
+/// shared memory: the most that fit, at most [`MAX_STAGED_SUPERS`], and a divisor of `supers`,
+/// so that every part is whole.
+///
+/// # Panics
+/// If not even one block fits.
+fn staged_supers(supers: u32, shared: usize, q6: bool) -> u32 {
+    let fit = (1..=supers.min(MAX_STAGED_SUPERS))
+        .rev()
+        .find(|&staged| supers.is_multiple_of(staged) && matvec_shared_bytes(staged, q6) <= shared);
+    fit.unwrap_or_else(|| {
+        panic!(
+            "a k-quant matvec takes {} bytes of shared memory for one block, the device has {shared}",
+            matvec_shared_bytes(1, q6)
+        )
+    })
+}
 
 /// Units in a cube of [`rows_kernel`].
 const ROWS_UNITS: u32 = 256;
@@ -23,9 +60,15 @@ const MAX_CUBES: u32 = 65_535;
 
 #[backend_extension(Cube: cfg(feature = "gpu"), Fusion: cfg(feature = "gpu"))]
 pub trait KQuantBackend: burn::backend::Backend {
-    /// `x` (1, k) times the transpose of `blocks`, an `n × k` matrix.
+    /// `x` (1, k) times the transpose of `blocks`, an `n × k` matrix. With `gated`, `x` is
+    /// (1, 2k), a gate then what it gates, and the row multiplied is `silu(gate) * up`.
     #[fusion(dtype = x, shape = Shape::new([1, *n]))]
-    fn kq_matvec(x: FloatTensor<Self>, blocks: IntTensor<Self>, n: usize) -> FloatTensor<Self>;
+    fn kq_matvec(
+        x: FloatTensor<Self>,
+        blocks: IntTensor<Self>,
+        n: usize,
+        gated: bool,
+    ) -> FloatTensor<Self>;
 
     /// Rows `ids` (u32) of `blocks`, an `n × k` matrix, in `dtype`.
     #[fusion(dtype = *dtype, shape = Shape::new([ids[0], *k]))]
@@ -47,11 +90,12 @@ pub trait KQuantBackend: burn::backend::Backend {
     ) -> FloatTensor<Self>;
 }
 
-pub(crate) fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+pub(crate) fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize, gated: bool) -> Tensor<2> {
     Tensor::from_dispatch(<Dispatch as KQuantBackend>::kq_matvec(
         x.into_dispatch(),
         blocks.into_dispatch(),
         n,
+        gated,
     ))
 }
 
@@ -135,11 +179,16 @@ fn grid(cubes: u32) -> CubeCount {
 }
 
 impl KQuantBackend for CubeBackend {
-    fn kq_matvec(x: FloatTensor<Self>, blocks: IntTensor<Self>, n: usize) -> FloatTensor<Self> {
+    fn kq_matvec(
+        x: FloatTensor<Self>,
+        blocks: IntTensor<Self>,
+        n: usize,
+        gated: bool,
+    ) -> FloatTensor<Self> {
         assert_eq!(blocks.dtype, DType::U32, "blocks are u32 words");
         let x = into_contiguous(x);
         let blocks = into_contiguous(blocks);
-        let k = x.meta.shape()[1];
+        let k = x.meta.shape()[1] / if gated { 2 } else { 1 };
         assert_eq!(x.meta.shape()[0], 1, "a matvec takes one row");
         let kind = BlockKind::of(blocks.meta.shape()[0], n, k);
         let dtype = x.dtype;
@@ -151,9 +200,14 @@ impl KQuantBackend for CubeBackend {
             client.empty(n * dtype.size()),
             dtype,
         );
+        let rows = MATVEC_ROWS;
         let cubes = u32::try_from(n)
             .expect("rows fit in u32")
-            .div_ceil(ROWS_PER_CUBE);
+            .div_ceil(ROWS_PER_CUBE * rows);
+        let supers = u32::try_from(k / QK_K).expect("blocks fit in u32");
+        let q6 = kind == BlockKind::Q6K;
+        let shared = client.properties().hardware.max_shared_memory_size;
+        let staged = staged_supers(supers, shared, q6);
         matvec_kernel::launch(
             &client,
             grid(cubes),
@@ -162,8 +216,12 @@ impl KQuantBackend for CubeBackend {
             blocks.into_tensor_arg(),
             out.clone().into_tensor_arg(),
             u32::try_from(n).expect("rows fit in u32"),
-            u32::try_from(k / QK_K).expect("blocks fit in u32"),
-            kind == BlockKind::Q6K,
+            supers,
+            staged,
+            q6,
+            rows,
+            ROWS_PER_CUBE,
+            gated,
             dtype_to_storage_type(dtype),
         );
         out
@@ -217,13 +275,15 @@ mod kernels {
         (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM + UNIT_POS
     }
 
-    /// Lane `lane` of the Q4_K block at word `base`: its eight values, each
-    /// times `x` at its place after `xb`, summed.
+    /// Lane `lane`'s share of the Q4_K block at word `base` of `blocks`: eight of its values,
+    /// unpacked, times `x` at their place after `xb`, summed; `x4` holds the sums of `x`'s
+    /// aligned fours.
     #[cube]
-    fn q4k_dot<F: Float>(
+    fn q4k_dot(
         blocks: &Tensor<u32>,
         base: usize,
-        x: &Tensor<F>,
+        x: &[f32],
+        x4: &[f32],
         xb: usize,
         lane: u32,
     ) -> f32 {
@@ -240,32 +300,23 @@ mod kernels {
         let m1 = dmin * f32::cast_from(byte(mw, b0));
         let m2 = dmin * f32::cast_from(byte(mw, b0 + 1));
         let q = blocks[base + 6 + lane as usize];
+        // The low and the high nibbles, a byte each.
+        let q_lo = q & 0x0F0F_0F0F;
+        let q_hi = (q >> 4) & 0x0F0F_0F0F;
         let at = xb + 64 * j as usize + l0;
         let mut lo = 0.0f32.runtime();
         let mut hi = 0.0f32.runtime();
-        let mut x_lo = 0.0f32.runtime();
-        let mut x_hi = 0.0f32.runtime();
         #[unroll]
         for b in 0..4u32 {
-            let xl = f32::cast_from(x[at + b as usize]);
-            let xh = f32::cast_from(x[at + 32 + b as usize]);
-            lo += f32::cast_from((q >> (8 * b)) & 0xF) * xl;
-            hi += f32::cast_from((q >> (8 * b + 4)) & 0xF) * xh;
-            x_lo += xl;
-            x_hi += xh;
+            lo += f32::cast_from(byte(q_lo, b)) * x[at + b as usize];
+            hi += f32::cast_from(byte(q_hi, b)) * x[at + 32 + b as usize];
         }
-        s1 * lo - m1 * x_lo + s2 * hi - m2 * x_hi
+        s1 * lo - m1 * x4[at / 4] + s2 * hi - m2 * x4[(at + 32) / 4]
     }
 
     /// Lane `lane` of the Q6_K block at word `base`, as [`q4k_dot`].
     #[cube]
-    fn q6k_dot<F: Float>(
-        blocks: &Tensor<u32>,
-        base: usize,
-        x: &Tensor<F>,
-        xb: usize,
-        lane: u32,
-    ) -> f32 {
+    fn q6k_dot(blocks: &Tensor<u32>, base: usize, x: &[f32], xb: usize, lane: u32) -> f32 {
         let d = f32::reinterpret(blocks[base + 52]);
         let n = lane / 16;
         let part = (lane % 16) / 8;
@@ -276,59 +327,118 @@ mod kernels {
         let is_hi = is_lo + 4;
         let sc_lo = signed_byte(blocks[base + 48 + (is_lo / 4) as usize], is_lo % 4);
         let sc_hi = signed_byte(blocks[base + 48 + (is_hi / 4) as usize], is_hi % 4);
+        // The six-bit values, a byte each.
+        let q_lo = (ql & 0x0F0F_0F0F) | (((qh >> (2 * part)) & 0x0303_0303) << 4);
+        let q_hi = ((ql >> 4) & 0x0F0F_0F0F) | (((qh >> (4 + 2 * part)) & 0x0303_0303) << 4);
         let at = xb + (128 * n + l0 + 32 * part) as usize;
         let mut lo = 0.0f32.runtime();
         let mut hi = 0.0f32.runtime();
         #[unroll]
         for b in 0..4u32 {
-            let qb = byte(ql, b);
-            let hb = byte(qh, b);
-            let q_lo = (qb & 0xF) | (((hb >> (2 * part)) & 3) << 4);
-            let q_hi = (qb >> 4) | (((hb >> (4 + 2 * part)) & 3) << 4);
-            lo += (f32::cast_from(q_lo) - 32.0) * f32::cast_from(x[at + b as usize]);
-            hi += (f32::cast_from(q_hi) - 32.0) * f32::cast_from(x[at + 64 + b as usize]);
+            lo += (f32::cast_from(byte(q_lo, b)) - 32.0) * x[at + b as usize];
+            hi += (f32::cast_from(byte(q_hi, b)) - 32.0) * x[at + 64 + b as usize];
         }
         d * (sc_lo * lo + sc_hi * hi)
     }
 
-    /// `out` (1, n) = `x` (1, k) times the transpose of `blocks`: 32 units to
-    /// a row, each unpacking eight values of every block of it, and their
-    /// sums added up in shared memory.
+    /// `out` (1, n) = `x` (1, k) times the transpose of `blocks`, `supers`
+    /// blocks a row: 32 units to a row, each unpacking eight values of every
+    /// block of it, and their sums added up in shared memory. The cube stages
+    /// `x` in f32, and for Q4_K the sums of its aligned fours, in shared
+    /// memory, `staged` blocks at a time, a divisor of `supers`. A row staged at once runs as
+    /// one unrolled pass; a longer one loops over its parts, adding each part's sums.
     #[cube(launch)]
     pub fn matvec_kernel<F: Float>(
         x: &Tensor<F>,
         blocks: &Tensor<u32>,
         out: &mut Tensor<F>,
         n: u32,
-        supers: u32,
+        #[comptime] supers: u32,
+        #[comptime] staged: u32,
         #[comptime] q6: bool,
+        #[comptime] rows: u32,
+        #[comptime] groups: u32,
+        #[comptime] gated: bool,
         #[define(F)] _dtype: ElemType,
     ) {
-        let mut partial = Shared::<[f32]>::new_slice(256usize);
+        let units = comptime!(32 * groups);
+        let span = comptime!(staged as usize * 256);
+        let mut partial = Shared::<[f32]>::new_slice(comptime!((units * rows) as usize));
+        let mut xs = Shared::<[f32]>::new_slice(span);
+        // Q6_K reads no sums of fours.
+        let mut x4 = Shared::<[f32]>::new_slice(comptime!(if q6 { 1 } else { span / 4 }));
+        let unit = UNIT_POS as usize;
         let lane = UNIT_POS % 32;
         let local = UNIT_POS / 32;
-        let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * 8 + local;
-        let words = if q6 { 53usize } else { 38usize };
-        let mut acc = 0.0f32.runtime();
-        if row < n {
-            for s in 0..supers {
-                let base = ((row * supers + s) as usize) * words;
-                let xb = (s as usize) * 256;
-                if q6 {
-                    acc += q6k_dot(blocks, base, x, xb, lane);
-                } else {
-                    acc += q4k_dot(blocks, base, x, xb, lane);
-                }
+        let first = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * groups + local) * rows;
+        let words = comptime!(if q6 { 53usize } else { 38usize });
+        let k = comptime!(supers as usize * 256);
+        let parts = comptime!(supers / staged);
+        if parts > 1 {
+            #[unroll]
+            for r in 0..rows {
+                partial[((local * rows + r) * 32 + lane) as usize] = 0.0;
             }
         }
-        partial[UNIT_POS as usize] = acc;
-        sync_cube();
-        if lane == 0 && row < n {
+        #[unroll(parts == 1)]
+        for part in 0..parts {
+            let from = (part * staged) as usize * 256;
+            #[unroll]
+            for i in 0..comptime!(span / units as usize) {
+                let at = i * comptime!(units as usize) + unit;
+                if gated {
+                    // Burn's `silu(gate) * up` in `F` as its fusion computes it, through Burn's
+                    // default `sigmoid`: `exp(-ln(1 + exp(-gate)))` in f32, three
+                    // transcendentals, then two products rounded to `F`.
+                    let gate = x[from + at];
+                    let up = x[k + from + at];
+                    let g = f32::cast_from(gate);
+                    let sigmoid = F::cast_from(f32::exp(-f32::ln(f32::exp(-g) + 1.0)));
+                    xs[at] = f32::cast_from(gate * sigmoid * up);
+                } else {
+                    xs[at] = f32::cast_from(x[from + at]);
+                }
+            }
+            sync_cube();
+            if !q6 {
+                // Summed in the order a lane once summed its four.
+                for i in range_stepped(unit, comptime!(span / 4), comptime!(units as usize)) {
+                    x4[i] = xs[4 * i] + xs[4 * i + 1] + xs[4 * i + 2] + xs[4 * i + 3];
+                }
+                sync_cube();
+            }
+            #[unroll]
+            for r in 0..rows {
+                let row = first + r;
+                let mut acc = 0.0f32.runtime();
+                if row < n {
+                    #[unroll]
+                    for s in 0..staged {
+                        let base = ((row * supers + part * staged + s) as usize) * words;
+                        let xb = (s as usize) * 256;
+                        if q6 {
+                            acc += q6k_dot(blocks, base, &xs, xb, lane);
+                        } else {
+                            acc += q4k_dot(blocks, base, &xs, &x4, xb, lane);
+                        }
+                    }
+                }
+                let at = ((local * rows + r) * 32 + lane) as usize;
+                if parts == 1 {
+                    partial[at] = acc;
+                } else {
+                    partial[at] += acc;
+                }
+            }
+            // The next part overwrites what this one read, and the sums below read every lane's.
+            sync_cube();
+        }
+        if lane < rows && first + lane < n {
             let mut sum = 0.0f32.runtime();
             for i in 0..32u32 {
-                sum += partial[(local * 32 + i) as usize];
+                sum += partial[((local * rows + lane) * 32 + i) as usize];
             }
-            out[row as usize] = F::cast_from(sum);
+            out[(first + lane) as usize] = F::cast_from(sum);
         }
     }
 

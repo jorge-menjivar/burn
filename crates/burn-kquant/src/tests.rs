@@ -220,6 +220,37 @@ fn words_of_another_shape_are_refused() {
     BlockKind::of(38 * 6 + 1, 3, 2 * QK_K);
 }
 
+#[test]
+fn a_matvec_reads_whole_blocks() {
+    assert_eq!(
+        crate::matvec_width([1, 2 * QK_K], 38 * 6, 3, false),
+        2 * QK_K
+    );
+    assert_eq!(
+        crate::matvec_width([1, 4 * QK_K], 53 * 6, 3, true),
+        2 * QK_K
+    );
+}
+
+#[test]
+#[should_panic(expected = "rows of whole 256-value blocks, not of 300 values")]
+fn a_matvec_refuses_a_row_of_part_of_a_block() {
+    // Floored, 300 values would pass for one block and the kernel would drop 44 of them.
+    crate::matvec_width([1, 300], 38 * 3, 3, false);
+}
+
+#[test]
+#[should_panic(expected = "not a row of 513 values")]
+fn a_gated_matvec_refuses_an_odd_row() {
+    crate::matvec_width([1, 2 * QK_K + 1], 38 * 3, 3, true);
+}
+
+#[test]
+#[should_panic(expected = "one row of activations, not 2")]
+fn a_matvec_refuses_two_rows() {
+    crate::matvec_width([2, QK_K], 38 * 3, 3, false);
+}
+
 #[cfg(feature = "gpu")]
 mod gpu {
     use super::*;
@@ -293,6 +324,87 @@ mod gpu {
                     "{kind:?} row {row}: {} {want}",
                     got[row]
                 );
+            }
+        }
+    }
+
+    /// The gated matvec multiplies by what Burn's `silu(gate) * up` computes, in f32 and in f16,
+    /// where the two products are rounded to f16 as Burn rounds them.
+    #[test]
+    fn the_gated_matvec_multiplies_silu_of_the_gate_by_the_up() {
+        let device = device();
+        let mut rng = Rng(0x5117_0b0e);
+        let (n, k) = (37, 2 * QK_K);
+        for (dtype, tolerance) in [(DType::F32, 1e-6), (DType::F16, 2e-3)] {
+            for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+                let words = repack(kind, &matrix(&mut rng, kind, n * k / QK_K));
+                let len = words.len();
+                let blocks = Tensor::<1, Int>::from_data(
+                    TensorData::new(words, [len]),
+                    (&device, DType::U32),
+                );
+                let x: Vec<f32> = (0..2 * k)
+                    .map(|_| f32::from(rng.byte()) / 32.0 - 4.0)
+                    .collect();
+                let gate_up =
+                    Tensor::<2>::from_data(TensorData::new(x, [1, 2 * k]), &device).cast(dtype);
+                let gate = gate_up.clone().narrow(1, 0, k);
+                let up = gate_up.clone().narrow(1, k, k);
+                let product = burn::tensor::activation::silu(gate) * up;
+                let want = values(matvec(product, blocks.clone(), n));
+                let got = values(matvec_gated(gate_up, blocks, n));
+                let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+                for (row, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tolerance * scale,
+                        "{dtype:?} {kind:?} row {row}: {g} {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A row too long to stage at once is staged a part at a time: 18 blocks in two parts of
+    /// nine, 17 in parts of one, plain and gated, against the host's unpacking.
+    #[test]
+    fn a_long_row_is_staged_in_parts() {
+        let device = device();
+        let mut rng = Rng(0x0057_a6ed);
+        let n = 21;
+        for supers in [18, 17] {
+            let k = supers * QK_K;
+            for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+                let words = repack(kind, &matrix(&mut rng, kind, n * supers));
+                let matrix = unpack(kind, &words);
+                let len = words.len();
+                let blocks = Tensor::<1, Int>::from_data(
+                    TensorData::new(words, [len]),
+                    (&device, DType::U32),
+                );
+                let x: Vec<f32> = (0..2 * k)
+                    .map(|_| f32::from(rng.byte()) / 128.0 - 1.0)
+                    .collect();
+                let gate_up =
+                    Tensor::<2>::from_data(TensorData::new(x.clone(), [1, 2 * k]), &device);
+                let plain = values(matvec(gate_up.clone().narrow(1, 0, k), blocks.clone(), n));
+                let product = burn::tensor::activation::silu(gate_up.clone().narrow(1, 0, k))
+                    * gate_up.clone().narrow(1, k, k);
+                let product = values(product);
+                let gated = values(matvec_gated(gate_up, blocks, n));
+                for (got, x, what) in [(plain, &x[..k], "plain"), (gated, &product[..], "gated")] {
+                    for row in 0..n {
+                        let want: f32 = matrix[row * k..(row + 1) * k]
+                            .iter()
+                            .zip(x)
+                            .map(|(w, x)| w * x)
+                            .sum();
+                        assert!(
+                            (got[row] - want).abs() <= 1e-3 * want.abs().max(1.0),
+                            "{kind:?} {supers} blocks {what}, row {row}: {} {want}",
+                            got[row]
+                        );
+                    }
+                }
             }
         }
     }

@@ -9,6 +9,8 @@ into f16, which takes three to four times the memory:
 - `KQuantLinear` is a bias-free linear layer over a matrix of blocks. A single row of activations,
   as in a decode step, runs a matrix-vector kernel that reads each block once. More rows, as in a
   prefill, unpack the matrix into the activations' type and use Burn's tuned matmul.
+- `matvec_gated` is that kernel for a feed-forward's down projection: it takes the gate and up
+  projections side by side and multiplies by `silu(gate) * up` without writing the product out.
 - `KQuantEmbedding` is a token embedding over a table of blocks. It unpacks only the rows it looks
   up.
 
