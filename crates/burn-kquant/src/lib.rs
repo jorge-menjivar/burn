@@ -15,6 +15,9 @@
 //! - [`rms_norm`] is Burn's `rms_norm` as one launch of cubek's tuned routine, under fusion too,
 //!   where Burn keeps the norm composed for its fused kernels.
 //!
+//! A model shipped in f16, bf16 or f32 has no blocks to keep, until [`quantize`] makes them:
+//! llama.cpp's reference Q4_K and Q6_K quantizer, on the host, into the bytes a GGUF holds.
+//!
 //! The blocks are repacked once, as they are read ([`repack`]): their f16 scales become f32 and
 //! Q4_K's six-bit scales and minimums a byte each, so every block takes a whole number of 32-bit
 //! words and the kernels only shift and mask words. A Q4_K block takes 152 bytes where the file
@@ -27,12 +30,14 @@
 
 #[cfg(feature = "gpu")]
 mod gpu;
+mod quantize;
 
 use burn::module::{Module, Param, ParamId};
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use half::f16;
 
 pub use gpu_api::*;
+pub use quantize::quantize;
 
 /// Values in a k-quant block.
 pub const QK_K: usize = 256;
