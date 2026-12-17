@@ -38,6 +38,9 @@ use crate::{BlockKind, QK_K, repack};
 /// Data offsets are multiples of this unless the file says otherwise.
 const DEFAULT_ALIGNMENT: u64 = 32;
 
+/// The dimensions of a ggml tensor.
+const GGML_MAX_DIMS: usize = 4;
+
 /// Below this many blocks a tensor is dequantized on the calling thread.
 const PARALLEL_MIN_BLOCKS: usize = 1 << 10;
 
@@ -440,6 +443,38 @@ impl Gguf {
             .flat_map(|f| f.tensors.iter().map(|t| t.name.as_str()))
     }
 
+    /// The bytes of the rows `rows` of the tensor `name` (its outermost dimension), as the file
+    /// stores them, without reading the rest: what a lookup into an embedding table reads.
+    /// Dequantize them with [`dequantize`], a row being a whole number of blocks.
+    ///
+    /// # Errors
+    /// If there is no such tensor, its layout is unknown, the rows are past its end, or the file
+    /// cannot be read.
+    pub fn row_bytes(
+        &self,
+        name: &str,
+        rows: std::ops::Range<usize>,
+    ) -> io::Result<(TensorInfo, Vec<u8>)> {
+        let &(f, t) = self.by_name.get(name).ok_or_else(|| missing(name))?;
+        let file = &self.files[f];
+        let info = &file.tensors[t];
+        let len = info
+            .len
+            .ok_or_else(|| invalid(format!("{name} is of an unknown layout")))?;
+        let count = info.rows();
+        if rows.start > rows.end || rows.end > count {
+            return Err(invalid(format!(
+                "rows {rows:?} of {name}, which has {count}"
+            )));
+        }
+        let row = len / count as u64;
+        let mut bytes =
+            vec![0; usize::try_from(row * rows.len() as u64).map_err(|e| invalid(e.to_string()))?];
+        file.file
+            .read_exact_at(&mut bytes, info.offset + row * rows.start as u64)?;
+        Ok((info.clone(), bytes))
+    }
+
     /// The bytes of the tensor `name`, in `order`.
     ///
     /// # Errors
@@ -732,6 +767,18 @@ fn read_directory(r: &mut Reader, file_len: u64) -> io::Result<Directory> {
             len = Some((elements / values * bytes) as u64);
         }
         shape.reverse();
+        // `llama-quantize` writes every tensor with ggml's four dimensions ("always write all
+        // dims"), padding with 1s outermost: a matrix comes out as `[1, 1, rows, cols]`, a norm
+        // as `[1, 1, 1, n]`. Python's writer gives the real dimensions. Only a four-dimensional
+        // entry can be padding, so only its outer 1s go.
+        if shape.len() == GGML_MAX_DIMS {
+            let pad = shape
+                .iter()
+                .take(GGML_MAX_DIMS - 1)
+                .take_while(|&&d| d == 1)
+                .count();
+            shape.drain(..pad);
+        }
         tensors.push(TensorInfo {
             name,
             shape,
@@ -1322,6 +1369,50 @@ mod tests {
             source.error()
         );
         assert_eq!(source.taken(), ["model.layers.0.self_attn.q_proj.weight"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_padding_of_four_dimensional_entries_is_dropped() {
+        let dir = temp_dir("padded");
+        let path = dir.join("t.gguf");
+        let mut rng = Rng(3);
+        let (rows, cols) = (4, QK_K);
+        let values: Vec<f32> = (0..rows * cols).map(|_| rng.value()).collect();
+        let q6k = crate::quantize(BlockKind::Q6K, &values);
+        let floats = |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 1f32.to_le_bytes()).collect() };
+        write_gguf(
+            &path,
+            &[("general.architecture", Meta::Str("qwen3tts"))],
+            &[
+                // As llama-quantize writes them: innermost first, padded with 1s to four.
+                (
+                    "output.weight",
+                    14,
+                    vec![cols as u64, rows as u64, 1, 1],
+                    q6k.clone(),
+                ),
+                ("output_norm.weight", 0, vec![8, 1, 1, 1], floats(8)),
+                // A real three-dimensional one, as Python's writer gives it, keeps its 1.
+                ("a.post_conv.weight", 0, vec![7, 6, 1], floats(42)),
+                // A real four-dimensional one with no padding.
+                ("a.four.weight", 0, vec![2, 3, 1, 2], floats(12)),
+            ],
+        );
+        let file = GgufFile::open(&path).unwrap();
+        let shape = |name: &str| file.tensor(name).unwrap().shape.clone();
+        assert_eq!(shape("output.weight"), [rows, cols]);
+        assert_eq!(file.tensor("output.weight").unwrap().rows(), rows);
+        assert_eq!(shape("output_norm.weight"), [8]);
+        assert_eq!(shape("a.post_conv.weight"), [1, 6, 7]);
+        assert_eq!(shape("a.four.weight"), [2, 1, 3, 2]);
+
+        // Rows read on their own are the whole tensor's.
+        let gguf = Gguf::from_files(vec![file]).unwrap();
+        let row = q6k.len() / rows;
+        let (_, two) = gguf.row_bytes("output.weight", 1..3).unwrap();
+        assert_eq!(two, q6k[row..3 * row]);
+        assert!(gguf.row_bytes("output.weight", 3..5).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
