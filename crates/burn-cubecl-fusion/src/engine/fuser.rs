@@ -84,12 +84,9 @@ impl TraceOperationFuser {
     }
 }
 
-impl OperationFuser<FuseTrace> for TraceOperationFuser {
-    fn fuse(&mut self, op: &OperationIr) {
-        if let FuserStatus::Closed = self.status {
-            return;
-        }
-
+impl TraceOperationFuser {
+    /// Fuses `op`, or closes the fuser when it rejects it.
+    fn fuse_or_close(&mut self, op: &OperationIr) {
         // Capture state before the fuse attempt so we can log a useful reason
         // if the fuser closes on this op.
         let prev_num_ops = self.num_ops;
@@ -172,6 +169,24 @@ impl OperationFuser<FuseTrace> for TraceOperationFuser {
         self.status = FuserStatus::Open;
         self.scoring.register(op);
         self.num_ops += 1;
+    }
+}
+
+impl OperationFuser<FuseTrace> for TraceOperationFuser {
+    fn fuse(&mut self, op: &OperationIr) {
+        if let FuserStatus::Closed = self.status {
+            return;
+        }
+
+        // The reference output shape may be widened while checking an operation's output, before
+        // the operation itself is accepted. A rejected operation must not leave that behind: the
+        // trace would then be built for a shape only the rejected operation defines, and a plan
+        // caching it is refused for naming a relative shape the stream never assigned.
+        let prev_output_shape = self.current_output_shape.clone();
+        self.fuse_or_close(op);
+        if let FuserStatus::Closed = self.status {
+            self.current_output_shape = prev_output_shape;
+        }
     }
 
     fn finish(&mut self) -> FuseTrace {
@@ -1045,6 +1060,38 @@ mod tests {
             "a cat of {num_inputs} inputs (estimated {} bindings) should be accepted with max_bindings = {MAX_BINDINGS}",
             num_inputs + CAT_OVERHEAD
         );
+    }
+
+    /// A rejected operation must not leave behind the reference output shape its output check
+    /// widened: the trace would be built for a shape only the rejected operation defines.
+    #[test]
+    fn a_rejected_operation_keeps_the_output_shape() {
+        // One input, one output and the metadata: three bindings.
+        let mut fuser = TraceOperationFuser::new(3, FuseSettings::default());
+        fuser.fuse(&OperationIr::Float(
+            DType::F32,
+            FloatOperationIr::Exp(UnaryOpIr {
+                input: tensor(0, &[0, 1], TensorStatus::ReadOnly),
+                out: tensor(1, &[0, 1], TensorStatus::NotInit),
+            }),
+        ));
+        assert_eq!(fuser.len(), 1);
+
+        // Its output broadcasts the reference along the first dimension, which widens the
+        // reference while the output is checked, but its two new inputs exceed the bindings.
+        fuser.fuse(&OperationIr::NumericFloat(
+            DType::F32,
+            NumericOperationIr::Add(BinaryOpIr {
+                lhs: tensor(2, &[2, 1], TensorStatus::ReadOnly),
+                rhs: tensor(3, &[2, 1], TensorStatus::ReadOnly),
+                out: tensor(4, &[2, 1], TensorStatus::NotInit),
+            }),
+        ));
+        assert_eq!(fuser.len(), 1);
+        assert_eq!(fuser.status(), FuserStatus::Closed);
+
+        let trace = fuser.finish();
+        assert_eq!(trace.blocks[0].shape_ref, Shape::from([0, 1]));
     }
 
     fn fuse_n_inputs_with_cat(n: usize, fuser: &mut TraceOperationFuser) {
