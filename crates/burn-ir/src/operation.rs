@@ -353,6 +353,8 @@ pub enum ModuleOperationIr {
     CtcLossBackward(CtcLossBackwardOpIr),
     /// Operation corresponding to [layer_norm](burn_backend::ops::ModuleOps::layer_norm).
     LayerNorm(LayerNormOpIr),
+    /// Operation corresponding to [rms_norm](burn_backend::ops::ModuleOps::rms_norm).
+    RmsNorm(RmsNormOpIr),
     /// Operation corresponding to [unfold4d](burn_backend::ops::ModuleOps::unfold4d).
     Unfold4d(Unfold4dOpIr),
     /// Operation corresponding to
@@ -4297,6 +4299,7 @@ impl ModuleOperationIr {
                 Some(beta) => Box::new([&repr.input, &repr.gamma, beta].into_iter()),
                 None => Box::new([&repr.input, &repr.gamma].into_iter()),
             },
+            ModuleOperationIr::RmsNorm(repr) => Box::new([&repr.input, &repr.gamma].into_iter()),
             ModuleOperationIr::Unfold4d(repr) => Box::new([&repr.x].into_iter()),
             ModuleOperationIr::ConvTranspose1dWeightBackward(repr) => {
                 Box::new([&repr.x, &repr.weight, &repr.output_grad].into_iter())
@@ -4423,6 +4426,7 @@ impl ModuleOperationIr {
             ModuleOperationIr::CtcLoss(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::CtcLossBackward(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::LayerNorm(repr) => Box::new([&repr.out].into_iter()),
+            ModuleOperationIr::RmsNorm(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::Unfold4d(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::ConvTranspose1dWeightBackward(repr) => {
                 Box::new([&repr.out].into_iter())
@@ -4743,6 +4747,10 @@ impl ModuleOperationIr {
                 if let Some(beta) = &mut repr.beta {
                     beta.mark_read_only(nodes, &mut output);
                 }
+            }
+            ModuleOperationIr::RmsNorm(repr) => {
+                repr.input.mark_read_only(nodes, &mut output);
+                repr.gamma.mark_read_only(nodes, &mut output);
             }
             ModuleOperationIr::Unfold4d(repr) => {
                 repr.x.mark_read_only(nodes, &mut output);
@@ -5153,6 +5161,12 @@ impl ModuleOperationIr {
                 v.visit_tensor_mut(&mut repr.out);
                 v.visit_scalar_mut(&mut repr.epsilon);
             }
+            ModuleOperationIr::RmsNorm(repr) => {
+                v.visit_tensor_mut(&mut repr.input);
+                v.visit_tensor_mut(&mut repr.gamma);
+                v.visit_tensor_mut(&mut repr.out);
+                v.visit_scalar_mut(&mut repr.epsilon);
+            }
             ModuleOperationIr::Unfold4d(repr) => {
                 v.visit_tensor_mut(&mut repr.x);
                 v.visit_tensor_mut(&mut repr.out);
@@ -5289,6 +5303,19 @@ pub struct LayerNormOpIr {
     pub gamma: TensorIr,
     /// Optional shift (beta) parameter.
     pub beta: Option<TensorIr>,
+    /// Numerical-stability epsilon.
+    pub epsilon: ScalarIr,
+    /// Output tensor.
+    pub out: TensorIr,
+}
+
+/// Operation IR for root mean square normalization.
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub struct RmsNormOpIr {
+    /// Input tensor.
+    pub input: TensorIr,
+    /// Scale (gamma) parameter.
+    pub gamma: TensorIr,
     /// Numerical-stability epsilon.
     pub epsilon: ScalarIr,
     /// Output tensor.

@@ -1737,6 +1737,36 @@ impl TensorCheck {
         check
     }
 
+    /// Checks if input is compatible with RMS norm parameters.
+    pub(crate) fn rms_norm<const D: usize, K: BasicOps>(
+        ops: &str,
+        input: &Tensor<D, K>,
+        gamma: &Tensor<1, K>,
+    ) -> Self {
+        let mut check = TensorCheck::Ok.binary_ops_device(ops, &input.device(), &gamma.device());
+        check = check.binary_ops_float_dtype(ops, input, gamma);
+
+        if D < 1 {
+            return check.register(
+                ops,
+                TensorError::new("RMS norm requires input with at least 1 dimension."),
+            );
+        }
+
+        let d_model = input.dims()[D - 1];
+        let gamma_dim = gamma.dims()[0];
+        if d_model != gamma_dim {
+            check = check.register(
+                ops,
+                TensorError::new(format!(
+                    "Last dimension of input ({d_model}) must match gamma dimension ({gamma_dim})."
+                )),
+            );
+        }
+
+        check
+    }
+
     /// Checks if input is compatible with batch norm parameters.
     pub(crate) fn batch_norm<const D: usize, K: BasicOps>(
         ops: &str,
@@ -2162,6 +2192,24 @@ mod tests {
         let input = Tensor::<2>::ones([2, 4], &device);
         let gamma = Tensor::<1>::ones([5], &device);
         check!(TensorCheck::layer_norm("layer_norm", &input, &gamma, None));
+    }
+
+    #[test]
+    #[should_panic(expected = "must match gamma dimension")]
+    fn rms_norm_shape_mismatch_panics() {
+        let device = Default::default();
+        let input = Tensor::<2>::ones([2, 4], &device);
+        let gamma = Tensor::<1>::ones([5], &device);
+        check!(TensorCheck::rms_norm("rms_norm", &input, &gamma));
+    }
+
+    #[test]
+    #[should_panic(expected = "do not have the same dtype")]
+    fn rms_norm_dtype_mismatch_panics() {
+        let device = Default::default();
+        let input = Tensor::<2>::ones([2, 4], &device);
+        let gamma = Tensor::<1>::ones([4], &device).cast(DType::F16);
+        check!(TensorCheck::rms_norm("rms_norm", &input, &gamma));
     }
 
     #[test]

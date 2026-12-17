@@ -1778,6 +1778,29 @@ fn layer_norm_impl(
     ))
 }
 
+/// Applies Root Mean Square Normalization over the last dimension of the input tensor.
+///
+/// Computes `x / sqrt(mean(x²) + epsilon) * gamma`, the mean reduced over the last axis, the
+/// squares summed in `f32`, or in `f64` for an `f64` input.
+///
+/// # Shapes
+///
+/// - input: `[..., any, d_model]`
+/// - gamma: `[d_model]`
+/// - output: `[..., any, d_model]`
+pub fn rms_norm<const D: usize>(input: Tensor<D>, gamma: Tensor<1>, epsilon: f64) -> Tensor<D> {
+    check!(TensorCheck::rms_norm("rms_norm", &input, &gamma));
+    Tensor::new(rms_norm_impl(input.primitive, gamma.primitive, epsilon))
+}
+
+fn rms_norm_impl(input: BridgeTensor, gamma: BridgeTensor, epsilon: f64) -> BridgeTensor {
+    BridgeTensor::float(Dispatch::rms_norm(
+        input.into_float(),
+        gamma.into_float(),
+        epsilon,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

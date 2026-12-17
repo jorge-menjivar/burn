@@ -1,5 +1,5 @@
 pub use super::attention::{AppendedKeys, AttentionCache};
-use super::{attention, conv, ctc, linear, pool};
+use super::{attention, conv, ctc, linear, norm, pool};
 use crate::ops::unfold::{create_unfolding_weight, unfold4d_using_conv2d};
 use crate::tensor::{BoolTensor, FloatTensor, IntTensor};
 use crate::{Backend, Scalar, TensorMetadata};
@@ -1199,6 +1199,28 @@ pub trait ModuleOps<B: Backend> {
             }
             None => scaled,
         }
+    }
+
+    /// Applies Root Mean Square Normalization over the last dimension of the input tensor.
+    ///
+    /// Computes `x / sqrt(mean(x²) + epsilon) * gamma`, where the mean is reduced over the last
+    /// axis. The squares are summed in `f32`, or in `f64` for an `f64` input; the output is in the
+    /// input's.
+    ///
+    /// # Arguments
+    ///
+    /// * `tensor` - Input tensor of shape `[..., d_model]`.
+    /// * `gamma` - Scale tensor of shape `[d_model]`, in the input's dtype.
+    /// * `epsilon` - Numerical stability term added to the mean of the squares before the square
+    ///   root.
+    ///
+    /// # Returns
+    ///
+    /// A tensor with the same shape and dtype as `tensor`.
+    ///
+    /// The default composes it from tensor operations ([norm::rms_norm_default]).
+    fn rms_norm(tensor: FloatTensor<B>, gamma: FloatTensor<B>, epsilon: f64) -> FloatTensor<B> {
+        norm::rms_norm_default::<B>(tensor, gamma, epsilon)
     }
 
     /// Computes the Connectionist Temporal Classification (CTC) loss.

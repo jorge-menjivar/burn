@@ -81,6 +81,7 @@ mod relu;
 mod remainder;
 mod repeat_dim;
 mod reshape;
+mod rms_norm;
 mod round;
 mod select;
 mod sigmoid;

@@ -477,6 +477,13 @@ impl<'a> OpClass<'a> {
                     .collect(),
                 outputs: [&desc.out].into_iter().collect(),
             },
+            ModuleOperationIr::RmsNorm(desc) => Self::Kind {
+                kind: OpKind::AlongDim {
+                    dim: desc.input.shape.num_dims() - 1,
+                },
+                inputs: [&desc.input, &desc.gamma].into_iter().collect(),
+                outputs: [&desc.out].into_iter().collect(),
+            },
             ModuleOperationIr::BatchNorm(desc) => Self::of_kind(
                 OpKind::PerChannel,
                 [&desc.x, &desc.gamma, &desc.beta, &desc.mean, &desc.variance],

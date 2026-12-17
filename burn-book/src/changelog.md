@@ -1415,6 +1415,16 @@ a struct with those fields. ([#6388](https://github.com/tracel-ai/burn/pull/6388
 - Fix incorrect `max_pool3d` gradients on CubeCL backends.
   ([#6428](https://github.com/tracel-ai/burn/pull/6428)) [@laggui](https://github.com/laggui)
 
+#### RMS normalization
+
+- Add `burn::tensor::module::rms_norm` and the `ModuleOps::rms_norm` backend hook, which `RmsNorm`
+  now calls. The default composes the norm from tensor operations as `RmsNorm` did, and fusion keeps
+  that composition so it still fuses with neighboring operations. CubeCL backends without fusion
+  run it as one CubeK kernel. An `f64` input now takes its mean square in `f64` instead of `f32`.
+  `ModuleOperationIr` gains `RmsNorm`, so remote clients and servers must be upgraded together.
+  ([#NNNN](https://github.com/tracel-ai/burn/pull/NNNN))
+  [@jorge-menjivar](https://github.com/jorge-menjivar)
+
 #### Stateful feed-forward activations
 
 Stateful `PositionWiseFeedForward` activations such as PReLU and SwiGLU are now trained and

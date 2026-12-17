@@ -264,6 +264,20 @@ impl<R: RouterChannel> ModuleOps<Self> for BackendRouter<R> {
             .output()
     }
 
+    fn rms_norm(
+        tensor: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        epsilon: f64,
+    ) -> FloatTensor<Self> {
+        let client = tensor.client.clone();
+        let desc = RmsNormOpIr::create(tensor.into_ir(), gamma.into_ir(), epsilon, || {
+            client.create_empty_handle()
+        });
+        client
+            .register(OperationIr::Module(ModuleOperationIr::RmsNorm(desc)))
+            .output()
+    }
+
     fn unfold4d(
         x: FloatTensor<Self>,
         kernel_size: [usize; 2],

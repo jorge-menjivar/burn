@@ -1,5 +1,4 @@
 use crate::Initializer;
-use burn::tensor::DType;
 
 use burn::tensor::assert_shape;
 use burn_core as burn;
@@ -11,6 +10,7 @@ use burn::module::Param;
 use burn::module::{Content, DisplaySettings, ModuleDisplay};
 use burn::tensor::Device;
 use burn::tensor::Tensor;
+use burn::tensor::module::rms_norm;
 
 /// Configuration to create a [RMS Norm](RmsNorm) layer using the [init function](RmsNormConfig::init).
 #[derive(Config, Debug)]
@@ -90,10 +90,9 @@ impl RmsNorm {
         let [d_model] = self.gamma.shape().dims();
         assert_shape!(x, [.., d_model]);
 
-        // Calculate the root-mean-square norm of the input tensor along the last dimension
-        let dtype = x.dtype();
-        let rms = (x.clone().cast(DType::F32).square().mean_dim(D - 1) + self.epsilon).sqrt();
-        (x / rms.cast(dtype)) * self.gamma.val().unsqueeze()
+        // A backend op, which a backend may run as one kernel: the squares summed in `f32`, or in
+        // `f64` for an `f64` input.
+        rms_norm(x, self.gamma.val(), self.epsilon)
     }
 }
 

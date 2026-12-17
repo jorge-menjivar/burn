@@ -729,6 +729,12 @@ impl RelativeOps for ModuleOperationIr {
                 epsilon: desc.epsilon,
                 out: desc.out.to_relative(converter),
             }),
+            ModuleOperationIr::RmsNorm(desc) => ModuleOperationIr::RmsNorm(RmsNormOpIr {
+                input: desc.input.to_relative(converter),
+                gamma: desc.gamma.to_relative(converter),
+                epsilon: desc.epsilon,
+                out: desc.out.to_relative(converter),
+            }),
             ModuleOperationIr::Unfold4d(desc) => ModuleOperationIr::Unfold4d(Unfold4dOpIr {
                 x: desc.x.to_relative(converter),
                 kernel_size: desc.kernel_size,

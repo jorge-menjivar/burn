@@ -2267,6 +2267,12 @@ impl<B: IrBackend> TensorInterpreter<B> {
                     let output = B::layer_norm(input, gamma, beta, desc.epsilon.elem());
                     handles.register_float_tensor::<B>(&desc.out.id, output);
                 }
+                ModuleOperationIr::RmsNorm(desc) => {
+                    let input = handles.get_float_tensor::<B>(&desc.input);
+                    let gamma = handles.get_float_tensor::<B>(&desc.gamma);
+                    let output = B::rms_norm(input, gamma, desc.epsilon.elem());
+                    handles.register_float_tensor::<B>(&desc.out.id, output);
+                }
                 ModuleOperationIr::Unfold4d(desc) => {
                     let x = handles.get_float_tensor::<B>(&desc.x);
                     let options = burn_backend::ops::UnfoldOptions::new(

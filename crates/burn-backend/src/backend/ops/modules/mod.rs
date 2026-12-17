@@ -7,6 +7,9 @@ pub mod linear;
 /// Module with attention operations.
 pub mod attention;
 
+/// Module with normalization operations.
+pub mod norm;
+
 /// Module with CTC loss operations.
 pub mod ctc;
 

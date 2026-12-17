@@ -725,6 +725,14 @@ impl ModuleOps<Self> for Dispatch {
         B::layer_norm(tensor, gamma, beta, epsilon)
     }
 
+    fn rms_norm(
+        tensor: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        epsilon: f64,
+    ) -> FloatTensor<Self> {
+        B::rms_norm(tensor, gamma, epsilon)
+    }
+
     #[backend_dispatch(skip)]
     fn has_attention_backward_for(query: &FloatTensor<Self>) -> bool {
         backend_list!(backward_capability, query, has_attention_backward_for)

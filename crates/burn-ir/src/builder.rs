@@ -618,6 +618,25 @@ impl LayerNormOpIr {
     }
 }
 
+impl RmsNormOpIr {
+    /// Create an RMS-norm IR.
+    pub fn create(
+        input: TensorIr,
+        gamma: TensorIr,
+        epsilon: f64,
+        new_id: impl FnOnce() -> TensorId,
+    ) -> Self {
+        let dtype = output_dtype([&input.dtype, &gamma.dtype]).unwrap();
+        let out = TensorIr::uninit(new_id(), input.shape.clone(), dtype);
+        RmsNormOpIr {
+            input,
+            gamma,
+            epsilon: ScalarIr::Float(epsilon),
+            out,
+        }
+    }
+}
+
 impl Unfold4dOpIr {
     /// Create an unfold4d IR.
     pub fn create(

@@ -4,6 +4,8 @@
 //! (what you get by default from burn-nn), the backend `layer_norm` fast
 //! path, and a `reshape -> layer_norm -> reshape-back` composite that
 //! mirrors a ConvNeXt-style channels-last layer norm. See issue #64 item 2.
+//! It also times `rms_norm` against the composition `burn::nn::RmsNorm` used before it called the
+//! backend hook.
 //!
 //! Run with:
 //! ```bash
@@ -78,6 +80,17 @@ fn decomposed_layer_norm<const D: usize>(
     let var = centered.clone().powi_scalar(2).mean_dim(dim);
     let normalized = centered / (var + epsilon).sqrt();
     normalized * gamma.unsqueeze() + beta.unsqueeze()
+}
+
+/// Decomposed rms_norm, mirroring what `burn::nn::RmsNorm::forward` did via primitive tensor ops
+/// before it called `burn_tensor::module::rms_norm`. Applies along the last dim.
+fn decomposed_rms_norm<const D: usize>(
+    input: Tensor<D>,
+    gamma: Tensor<1>,
+    epsilon: f32,
+) -> Tensor<D> {
+    let rms = (input.clone().square().mean_dim(D - 1) + epsilon).sqrt();
+    (input / rms) * gamma.unsqueeze()
 }
 
 macro_rules! bench_backend {
@@ -184,6 +197,78 @@ macro_rules! bench_backend {
                     let (g, b) = make_gamma_beta(768);
                     bencher
                         .bench_synced(|| trait_layer_norm(x.clone(), g.clone(), b.clone(), 1e-5));
+                }
+            }
+
+            // Transformer hidden states: one decoded token, then a prompt.
+            #[divan::bench_group(name = "rms_norm_decomposed")]
+            mod rms_norm_decomposed {
+                use super::*;
+
+                #[divan::bench]
+                fn d1024_seq1(bencher: Bencher) {
+                    let x = make_tensor_3d(1, 1, 1024);
+                    let (g, _) = make_gamma_beta(1024);
+                    bencher.bench_synced(|| decomposed_rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+
+                #[divan::bench]
+                fn d4096_seq1(bencher: Bencher) {
+                    let x = make_tensor_3d(1, 1, 4096);
+                    let (g, _) = make_gamma_beta(4096);
+                    bencher.bench_synced(|| decomposed_rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+
+                #[divan::bench]
+                fn d1024_seq512(bencher: Bencher) {
+                    let x = make_tensor_3d(1, 512, 1024);
+                    let (g, _) = make_gamma_beta(1024);
+                    bencher.bench_synced(|| decomposed_rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+
+                #[divan::bench]
+                fn d768_seq512_b2(bencher: Bencher) {
+                    let x = make_tensor_3d(2, 512, 768);
+                    let (g, _) = make_gamma_beta(768);
+                    bencher.bench_synced(|| decomposed_rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+            }
+
+            // Transformer hidden states: one decoded token, then a prompt.
+            #[divan::bench_group(name = "rms_norm_trait")]
+            mod rms_norm_trait {
+                use super::*;
+
+                #[divan::bench]
+                fn d1024_seq1(bencher: Bencher) {
+                    let x = make_tensor_3d(1, 1, 1024);
+                    let (g, _) = make_gamma_beta(1024);
+                    bencher
+                        .bench_synced(|| burn_tensor::module::rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+
+                #[divan::bench]
+                fn d4096_seq1(bencher: Bencher) {
+                    let x = make_tensor_3d(1, 1, 4096);
+                    let (g, _) = make_gamma_beta(4096);
+                    bencher
+                        .bench_synced(|| burn_tensor::module::rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+
+                #[divan::bench]
+                fn d1024_seq512(bencher: Bencher) {
+                    let x = make_tensor_3d(1, 512, 1024);
+                    let (g, _) = make_gamma_beta(1024);
+                    bencher
+                        .bench_synced(|| burn_tensor::module::rms_norm(x.clone(), g.clone(), 1e-6));
+                }
+
+                #[divan::bench]
+                fn d768_seq512_b2(bencher: Bencher) {
+                    let x = make_tensor_3d(2, 512, 768);
+                    let (g, _) = make_gamma_beta(768);
+                    bencher
+                        .bench_synced(|| burn_tensor::module::rms_norm(x.clone(), g.clone(), 1e-6));
                 }
             }
 

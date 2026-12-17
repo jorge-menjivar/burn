@@ -509,6 +509,14 @@ impl ModuleOps<Self> for CubeBackend {
         )
     }
 
+    fn rms_norm(
+        tensor: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        epsilon: f64,
+    ) -> FloatTensor<Self> {
+        kernel::rms_norm::rms_norm(tensor, gamma, epsilon)
+    }
+
     fn has_attention_backward() -> bool {
         true
     }
