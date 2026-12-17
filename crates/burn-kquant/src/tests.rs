@@ -328,6 +328,165 @@ mod gpu {
         }
     }
 
+    /// The product of many rows by the blocks is the activations times the host's unpacking, to
+    /// f32 rounding, at rows and columns that fill no box of cubek's routine, a single block a row
+    /// and a prompt's rows, on both sides of the rows the routine takes from; in f16 to its
+    /// rounding too. Columns no multiple of four, which the
+    /// routine does not take, are unpacked and multiplied by Burn's matmul instead.
+    #[test]
+    fn the_product_of_many_rows_is_the_unpacked_product() {
+        let device = device();
+        let mut rng = Rng(0x0a7_e1e5);
+        for (m, n, k) in [
+            (2, 64, QK_K),
+            (7, 36, 3 * QK_K),
+            (13, 36, 3 * QK_K),
+            (130, 132, 2 * QK_K),
+            (385, 256, 4 * QK_K),
+            (5, 37, QK_K),
+        ] {
+            for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+                let words = repack(kind, &matrix(&mut rng, kind, n * k / QK_K));
+                let weights = unpack(kind, &words);
+                let len = words.len();
+                let blocks = Tensor::<1, Int>::from_data(
+                    TensorData::new(words, [len]),
+                    (&device, DType::U32),
+                );
+                let x: Vec<f32> = (0..m * k)
+                    .map(|_| f32::from(rng.byte()) / 128.0 - 1.0)
+                    .collect();
+                for dtype in [DType::F32, DType::F16] {
+                    let xs = Tensor::<2>::from_data(TensorData::new(x.clone(), [m, k]), &device)
+                        .cast(dtype);
+                    let got = values(matmul(xs, blocks.clone(), n));
+                    assert_eq!(got.len(), m * n);
+                    for row in 0..m {
+                        for col in 0..n {
+                            let products = weights[col * k..(col + 1) * k]
+                                .iter()
+                                .zip(&x[row * k..(row + 1) * k])
+                                .map(|(w, x)| f64::from(*w) * f64::from(*x));
+                            let (want, magnitude) =
+                                products.fold((0f64, 0f64), |(s, a), p| (s + p, a + p.abs()));
+                            let rounding = if dtype == DType::F16 { 2e-3 } else { 1e-6 };
+                            let tolerance = 1e-4 * magnitude + rounding * want.abs() + 1e-5;
+                            let value = f64::from(got[row * n + col]);
+                            assert!(
+                                (value - want).abs() <= tolerance,
+                                "{kind:?} {dtype:?} {m}x{n}x{k} [{row}, {col}]: {value} {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The mean time of `f` over enough calls to take about a fifth of a second, after three
+    /// calls that tune it, every output held until the device is done.
+    fn time<T>(device: &Device, mut f: impl FnMut() -> T) -> f64 {
+        use std::time::Instant;
+        for _ in 0..3 {
+            let _held = f();
+            device.sync().unwrap();
+        }
+        let started = Instant::now();
+        let first = f();
+        device.sync().unwrap();
+        let once = started.elapsed().as_secs_f64();
+        drop(first);
+        let calls = ((0.2 / once.max(1e-6)) as usize).clamp(3, 200);
+        let started = Instant::now();
+        let held: Vec<T> = (0..calls).map(|_| f()).collect();
+        device.sync().unwrap();
+        let mean = started.elapsed().as_secs_f64() / calls as f64;
+        drop(held);
+        mean
+    }
+
+    /// Times the product of many rows by k-quant blocks (`matmul`) against the blocks unpacked
+    /// then Burn's tuned matmul, the path it replaces, and for a few rows against one matvec a
+    /// row, in f16, at the prefill shapes of Voxtral Mini 3B, Qwen3-ASR 1.7B and S1-mini (Qwen3
+    /// 0.6B). `KQ_BENCH_ROWS` overrides the rows (comma-separated), `KQ_BENCH_MODELS` picks
+    /// models (`voxtral,asr,s1`), `KQ_BENCH_KINDS` the kinds (`q4k,q6k`).
+    #[test]
+    #[ignore = "a benchmark: run on purpose, alone"]
+    fn bench_the_product_of_many_rows() {
+        let device = device();
+        let env = |name: &str, default: &str| std::env::var(name).unwrap_or(default.into());
+        let rows: Vec<usize> = env("KQ_BENCH_ROWS", "2,4,8,16,64,128,385,1024")
+            .split(',')
+            .map(|r| r.trim().parse().unwrap())
+            .collect();
+        let models = env("KQ_BENCH_MODELS", "voxtral,asr,s1");
+        let kinds = env("KQ_BENCH_KINDS", "q4k,q6k");
+        // (model, projection, n, k): each distinct projection a layer runs.
+        let shapes: &[(&str, &str, usize, usize)] = &[
+            ("voxtral", "q", 4096, 3072),
+            ("voxtral", "k/v", 1024, 3072),
+            ("voxtral", "o", 3072, 4096),
+            ("voxtral", "gate/up", 8192, 3072),
+            ("voxtral", "down", 3072, 8192),
+            ("asr", "q/o", 2048, 2048),
+            ("asr", "k/v", 1024, 2048),
+            ("asr", "gate/up", 6144, 2048),
+            ("asr", "down", 2048, 6144),
+            ("s1", "q", 2048, 1024),
+            ("s1", "k/v", 1024, 1024),
+            ("s1", "o", 1024, 2048),
+            ("s1", "gate/up", 3072, 1024),
+            ("s1", "down", 1024, 3072),
+        ];
+        let mut rng = Rng(0xbe9c_4000);
+        println!("model\tproj\tkind\tn\tk\tm\tnew_ms\tunpack_matmul_ms\tmatvecs_ms\tspeedup");
+        for &(model, projection, n, k) in shapes {
+            if !models.split(',').any(|m| m == model) {
+                continue;
+            }
+            for kind in [BlockKind::Q4K, BlockKind::Q6K] {
+                let name = if kind == BlockKind::Q4K { "q4k" } else { "q6k" };
+                if !kinds.split(',').any(|k| k == name) {
+                    continue;
+                }
+                let words = repack(kind, &matrix(&mut rng, kind, n * k / QK_K));
+                let len = words.len();
+                let blocks = Tensor::<1, Int>::from_data(
+                    TensorData::new(words, [len]),
+                    (&device, DType::U32),
+                );
+                for &m in &rows {
+                    let x: Vec<f32> = (0..m * k)
+                        .map(|_| f32::from(rng.byte()) / 128.0 - 1.0)
+                        .collect();
+                    let xs = Tensor::<2>::from_data(TensorData::new(x, [m, k]), &device)
+                        .cast(DType::F16);
+                    let new = time(&device, || matmul(xs.clone(), blocks.clone(), n));
+                    let old = time(&device, || {
+                        let weight = dequantize_all(blocks.clone(), n, k, DType::F16);
+                        xs.clone().matmul(weight.transpose())
+                    });
+                    let matvecs = if m <= 16 {
+                        let t = time(&device, || {
+                            (0..m)
+                                .map(|r| matvec(xs.clone().narrow(0, r, 1), blocks.clone(), n))
+                                .collect::<Vec<_>>()
+                        });
+                        format!("{:.3}", 1e3 * t)
+                    } else {
+                        "-".into()
+                    };
+                    println!(
+                        "{model}\t{projection}\t{name}\t{n}\t{k}\t{m}\t{:.3}\t{:.3}\t{matvecs}\t{:.2}",
+                        1e3 * new,
+                        1e3 * old,
+                        old / new
+                    );
+                }
+            }
+        }
+    }
+
     /// The gated matvec multiplies by what Burn's `silu(gate) * up` computes, in f32 and in f16,
     /// where the two products are rounded to f16 as Burn rounds them.
     #[test]

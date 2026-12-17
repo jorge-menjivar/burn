@@ -11,6 +11,7 @@ use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor, tune
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
 use cubecl::{CubeCount, CubeDim};
+use cubek::kquant::kernels::{KQuantFormat, KQuantMatmulCall, KQuantMatmulTensors};
 use cubek::microkernel::rope::RopePairing;
 use cubek::rope::kernels::{RopeCall, RopeNorm};
 
@@ -74,6 +75,13 @@ pub trait KQuantBackend: burn::backend::Backend {
         n: usize,
         gated: bool,
     ) -> FloatTensor<Self>;
+
+    /// `x` (m, k) times the transpose of `blocks`, an `n × k` matrix: (m, n), in `x`'s type.
+    /// Cubek's product by k-quant blocks, tuned for the rows, which decodes the blocks a stage at
+    /// a time as it multiplies; the blocks unpacked then Burn's matmul where the routine does not
+    /// take the operands.
+    #[fusion(dtype = x, shape = Shape::new([x[0], *n]))]
+    fn kq_matmul(x: FloatTensor<Self>, blocks: IntTensor<Self>, n: usize) -> FloatTensor<Self>;
 
     /// Rows `ids` (u32) of `blocks`, an `n × k` matrix, in `dtype`.
     #[fusion(dtype = *dtype, shape = Shape::new([ids[0], *k]))]
@@ -229,6 +237,22 @@ pub(crate) fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize, gated: bool
     ))
 }
 
+/// The fewest rows cubek's product by the blocks takes; fewer are unpacked then multiplied.
+///
+/// Below it, a cube of the product has too few rows to fill and walks the whole of `k` alone, while
+/// the unpacking is cheap: on wukong (RDNA2, RADV), at the projections of Voxtral Mini, Qwen3-ASR
+/// 1.7B and Qwen3 0.6B in f16, unpacking then Burn's matmul took 0.3 to 0.9 times the product's
+/// time up to 8 rows, and from 16 rows the product was the faster, by 1.2 to 3.3 times there.
+const FUSED_MIN_ROWS: usize = 9;
+
+pub(crate) fn matmul(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+    Tensor::from_dispatch(<Dispatch as KQuantBackend>::kq_matmul(
+        x.into_dispatch(),
+        blocks.into_dispatch(),
+        n,
+    ))
+}
+
 pub(crate) fn rows(
     blocks: Tensor<1, Int>,
     ids: Tensor<1, Int>,
@@ -355,6 +379,32 @@ impl KQuantBackend for CubeBackend {
             dtype_to_storage_type(dtype),
         );
         out
+    }
+
+    fn kq_matmul(x: FloatTensor<Self>, blocks: IntTensor<Self>, n: usize) -> FloatTensor<Self> {
+        assert_eq!(blocks.dtype, DType::U32, "blocks are u32 words");
+        let x = into_contiguous(x);
+        let blocks = into_contiguous(blocks);
+        let k = x.meta.shape()[1];
+        let format = match BlockKind::of(blocks.meta.shape()[0], n, k) {
+            BlockKind::Q4K => KQuantFormat::Q4K,
+            BlockKind::Q6K => KQuantFormat::Q6K,
+        };
+        let (client, device, dtype) = (x.client.clone(), x.device.clone(), x.dtype);
+        let call = KQuantMatmulCall {
+            client: client.clone(),
+            lhs: x.clone().plain(),
+            blocks: blocks.clone().plain(),
+            n,
+            format,
+        };
+        if x.meta.shape()[0] < FUSED_MIN_ROWS || KQuantMatmulTensors::problem_of(&call).is_err() {
+            // The blocks unpacked into a temporary the tuned matmul reads as a dense weight.
+            let weight = unpack_rows(blocks, None, n, k, dtype);
+            return CubeBackend::float_matmul(x, CubeBackend::float_transpose(weight));
+        }
+        let out = crate::tune::launch_tuned(call, &device);
+        CubeTensor::new(client, out.handle, *out.metadata, device, dtype)
     }
 
     fn kq_rows(

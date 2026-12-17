@@ -33,8 +33,9 @@ loader = ["dep:serde_json", "dep:log"]
 burn = { workspace = true, features = ["std"] }
 burn-cubecl = { workspace = true, optional = true, features = ["default"] }
 cubecl = { workspace = true, optional = true }
-# The rotary embedding routine with its RMS norm stage, which `kq_norm_rope` launches.
-cubek = { workspace = true, optional = true, features = ["rope"] }
+# The rotary embedding routine with its RMS norm stage, which `kq_norm_rope` launches, and the
+# product by k-quant blocks, which `kq_matmul` launches.
+cubek = { workspace = true, optional = true, features = ["rope", "kquant"] }
 half = { workspace = true }
 log = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["std"] }
