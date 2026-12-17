@@ -16,7 +16,9 @@
 //!   where Burn keeps the norm composed for its fused kernels.
 //!
 //! A model shipped in f16, bf16 or f32 has no blocks to keep, until [`quantize`] makes them:
-//! llama.cpp's reference Q4_K and Q6_K quantizer, on the host, into the bytes a GGUF holds.
+//! llama.cpp's reference Q4_K and Q6_K quantizer, on the host, into the bytes a GGUF holds. With
+//! the `loader` feature, `loader` makes them as a model is built from its safetensors, with
+//! llama.cpp's Q4_K_M placement, on every core, and keeps them in a cache for the next load.
 //!
 //! The blocks are repacked once, as they are read ([`repack`]): their f16 scales become f32 and
 //! Q4_K's six-bit scales and minimums a byte each, so every block takes a whole number of 32-bit
@@ -30,6 +32,8 @@
 
 #[cfg(feature = "gpu")]
 mod gpu;
+#[cfg(feature = "loader")]
+pub mod loader;
 mod quantize;
 
 use burn::module::{Module, Param, ParamId};
