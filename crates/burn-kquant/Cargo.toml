@@ -22,7 +22,7 @@ metal = ["burn/metal", "gpu"]
 rocm = ["burn/rocm", "gpu"]
 vulkan = ["burn/vulkan", "gpu"]
 wgpu = ["burn/wgpu", "gpu"]
-gpu = ["burn/cubecl", "burn/extension", "burn/fusion", "dep:burn-cubecl", "dep:cubecl"]
+gpu = ["burn/cubecl", "burn/extension", "burn/fusion", "dep:burn-cubecl", "dep:cubecl", "dep:cubek"]
 # The CPU backend, for the host functions and tests; the kernels are not offered on it.
 flex = ["burn/flex"]
 
@@ -30,6 +30,8 @@ flex = ["burn/flex"]
 burn = { workspace = true, features = ["std"] }
 burn-cubecl = { workspace = true, optional = true, features = ["default"] }
 cubecl = { workspace = true, optional = true }
+# The rotary embedding routine with its RMS norm stage, which `kq_norm_rope` launches.
+cubek = { workspace = true, optional = true, features = ["rope"] }
 half = { workspace = true }
 
 [dev-dependencies]

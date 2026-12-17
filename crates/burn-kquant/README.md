@@ -13,6 +13,9 @@ into f16, which takes three to four times the memory:
   projections side by side and multiplies by `silu(gate) * up` without writing the product out.
 - `KQuantEmbedding` is a token embedding over a table of blocks. It unpacks only the rows it looks
   up.
+- `norm_rope` normalizes and rotates the query and key heads of a Qwen3 layer in one kernel, cubek's
+  rotary embedding routine with its RMS norm stage. `norm_rope_fused` says whether it runs as one
+  kernel; otherwise it is Burn's `rms_norm` then `rotary_encoding`.
 
 The kernels are a backend extension, so they join the fusion stream like any other operation.
 They run on the CubeCL GPU backends. `available(device)` says whether a device has them.

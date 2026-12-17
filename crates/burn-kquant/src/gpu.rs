@@ -4,10 +4,15 @@
 use burn::backend::Dispatch;
 use burn::backend::backend_extension;
 use burn::backend::cubecl::dtype_to_storage_type;
+use burn::backend::ops::{FloatTensorOps, RotaryPairing};
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::tensor::{DType, Int, IntDType, Shape, Tensor};
-use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
+use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor, tune::GroupPriority};
+use cubecl::client::Client;
+use cubecl::features::TypeUsage;
 use cubecl::{CubeCount, CubeDim};
+use cubek::microkernel::rope::RopePairing;
+use cubek::rope::kernels::{RopeCall, RopeNorm};
 
 use crate::{BlockKind, QK_K};
 use kernels::{matvec_kernel, rows_kernel};
@@ -88,6 +93,112 @@ pub trait KQuantBackend: burn::backend::Backend {
         k: usize,
         dtype: DType,
     ) -> FloatTensor<Self>;
+
+    /// Each head of `x` (batch, heads, seq, d) over its root mean square, plus `epsilon`, times
+    /// its row of `weight` ((d) shared, or (heads, d)), as Burn's `rms_norm` computes it, then
+    /// rotated by the rows `positions` (batch or 1, seq) name of `cos` and `sin`
+    /// (positions, rotary / 2), its halves paired: Qwen3's query and key norm and `RoPE`, one
+    /// kernel. Cubek's rotary embedding routine with its norm stage, tuned like Burn's
+    /// `rotary_encoding`; burn-cubecl's `rms_norm` then `rotary_encoding` where the routine does
+    /// not take the operands on the device ([`norm_rope_takes`]).
+    #[fusion(dtype = x, shape = x)]
+    fn kq_norm_rope(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        positions: IntTensor<Self>,
+        epsilon: f32,
+    ) -> FloatTensor<Self>;
+}
+
+/// Whether cubek's rotary embedding routine, with its norm stage, takes these operands on
+/// `client`'s device, as burn-cubecl asks of the rotation alone: `x` (batch, heads, seq, d) of a
+/// half or single precision float the device computes in, the weight ((d), (1, d) or (heads, d))
+/// and the tables ((positions, half), `0 < 2 · half ≤ d`) of its type, and integer positions
+/// (batch or 1, seq) the device reads.
+pub(crate) fn norm_rope_takes(
+    client: &Client,
+    x: (&[usize], DType),
+    weight: (&[usize], DType),
+    [cos, sin]: [(&[usize], DType); 2],
+    positions: (&[usize], DType),
+) -> bool {
+    let usage = |dtype: DType| client.properties().type_usage(dtype_to_storage_type(dtype));
+    let ([batch, heads, seq, dim], [rows, half], [entries, length]) = (x.0, cos.0, positions.0)
+    else {
+        return false;
+    };
+    let weight_rows = match weight.0 {
+        [channels] if channels == dim => 1,
+        [rows, channels] if channels == dim => *rows,
+        _ => 0,
+    };
+    *rows > 0
+        && *half > 0
+        && 2 * half <= *dim
+        && sin.0 == cos.0
+        && (weight_rows == 1 || weight_rows == *heads)
+        && length == seq
+        && (*entries == 1 || entries == batch)
+        && matches!(x.1, DType::F16 | DType::BF16 | DType::F32)
+        && [weight.1, cos.1, sin.1] == [x.1; 3]
+        && matches!(
+            positions.1,
+            DType::I32 | DType::U32 | DType::I64 | DType::U64
+        )
+        && usage(x.1).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer)
+        && usage(positions.1).is_superset(TypeUsage::Conversion | TypeUsage::Buffer)
+}
+
+/// [`KQuantBackend::kq_norm_rope`] as burn-cubecl's ops: `rms_norm`, by a weight of ones then the
+/// heads' rows where there is one a head, then `rotary_encoding`, each cubek's routine where it
+/// takes its operands and Burn's composition where not.
+fn norm_rope_composed(
+    x: CubeTensor,
+    weight: CubeTensor,
+    cos: CubeTensor,
+    sin: CubeTensor,
+    positions: CubeTensor,
+    epsilon: f32,
+) -> CubeTensor {
+    use burn_cubecl::kernel::{rms_norm::rms_norm, rope::rotary_encoding};
+    let dim = x.meta.shape()[3];
+    let rows = weight.meta.shape().num_elements() / dim.max(1);
+    let epsilon = f64::from(epsilon);
+    let normed = if rows == 1 {
+        rms_norm(
+            x,
+            CubeBackend::float_reshape(weight, Shape::new([dim])),
+            epsilon,
+        )
+    } else {
+        let ones = CubeBackend::float_ones(Shape::new([dim]), &x.device, x.dtype.into());
+        CubeBackend::float_mul(
+            rms_norm(x, ones, epsilon),
+            CubeBackend::float_reshape(weight, Shape::new([1, rows, 1, dim])),
+        )
+    };
+    rotary_encoding(normed, cos, sin, positions, RotaryPairing::Halves)
+}
+
+/// See [`KQuantBackend::kq_norm_rope`].
+pub(crate) fn norm_rope<const W: usize>(
+    x: Tensor<4>,
+    weight: Tensor<W>,
+    cos: Tensor<2>,
+    sin: Tensor<2>,
+    positions: Tensor<2, Int>,
+    epsilon: f32,
+) -> Tensor<4> {
+    Tensor::from_dispatch(<Dispatch as KQuantBackend>::kq_norm_rope(
+        x.into_dispatch(),
+        weight.into_dispatch(),
+        cos.into_dispatch(),
+        sin.into_dispatch(),
+        positions.into_dispatch(),
+        epsilon,
+    ))
 }
 
 pub(crate) fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize, gated: bool) -> Tensor<2> {
@@ -244,6 +355,44 @@ impl KQuantBackend for CubeBackend {
         dtype: DType,
     ) -> FloatTensor<Self> {
         unpack_rows(blocks, None, n, k, dtype)
+    }
+
+    fn kq_norm_rope(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        positions: IntTensor<Self>,
+        epsilon: f32,
+    ) -> FloatTensor<Self> {
+        let served = norm_rope_takes(
+            &x.client,
+            (&x.meta.shape()[..], x.dtype),
+            (&weight.meta.shape()[..], weight.dtype),
+            [
+                (&cos.meta.shape()[..], cos.dtype),
+                (&sin.meta.shape()[..], sin.dtype),
+            ],
+            (&positions.meta.shape()[..], positions.dtype),
+        );
+        if !served {
+            return norm_rope_composed(x, weight, cos, sin, positions, epsilon);
+        }
+        let (client, device, dtype) = (x.client.clone(), x.device.clone(), x.dtype);
+        let call = RopeCall {
+            client: client.clone(),
+            input: x.plain(),
+            cos: cos.plain(),
+            sin: sin.plain(),
+            positions: positions.plain(),
+            pairing: RopePairing::Halves,
+            norm: Some(RopeNorm {
+                weight: weight.plain(),
+                epsilon,
+            }),
+        };
+        let out = burn_cubecl::kernel::rope::launch_tuned(call, &device, GroupPriority::DEFAULT);
+        CubeTensor::new(client, out.handle, *out.metadata, device, dtype)
     }
 }
 

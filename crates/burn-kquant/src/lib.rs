@@ -9,6 +9,9 @@
 //!   into the activations' type and run the tuned matmul over it, so prompts run at the speed of
 //!   dense weights.
 //! - [`KQuantEmbedding`] looks its tokens up in a table of blocks, unpacking only their rows.
+//! - [`norm_rope`] normalizes and rotates the query and key heads of a Qwen3 layer in one kernel,
+//!   cubek's rotary embedding routine with its RMS norm stage. Burn's `rotary_encoding` op has no
+//!   norm stage, so this crate reaches the routine through its backend extension.
 //!
 //! The blocks are repacked once, as they are read ([`repack`]): their f16 scales become f32 and
 //! Q4_K's six-bit scales and minimums a byte each, so every block takes a whole number of 32-bit
@@ -448,6 +451,77 @@ mod gpu_api {
     pub fn dequantize_all(blocks: Tensor<1, Int>, n: usize, k: usize, dtype: DType) -> Tensor<2> {
         crate::gpu::dequantize(blocks, n, k, dtype)
     }
+
+    /// Whether [`norm_rope`] runs as one kernel for these operands: on a device that runs the
+    /// kernels and computes in `x`'s type, `x` of a half or single precision float, the rest of
+    /// its type, the weight (d) or (heads, d), and integer positions the device reads.
+    pub fn norm_rope_fused<const W: usize>(
+        x: &Tensor<4>,
+        weight: &Tensor<W>,
+        cos: &Tensor<2>,
+        sin: &Tensor<2>,
+        positions: &Tensor<2, Int>,
+    ) -> bool {
+        let device = x.device();
+        let DispatchDevice::Cube(cube) = device.as_dispatch() else {
+            return false;
+        };
+        available(&device)
+            && crate::gpu::norm_rope_takes(
+                &cube.client(),
+                (&x.dims(), x.dtype()),
+                (&weight.dims(), weight.dtype()),
+                [(&cos.dims(), cos.dtype()), (&sin.dims(), sin.dtype())],
+                (&positions.dims(), positions.dtype()),
+            )
+    }
+
+    /// Qwen3's query and key norm then `RoPE`: each head of `x` (batch, heads, seq, d) over its
+    /// root mean square, plus `epsilon`, times its row of `weight` ((d) shared, or (heads, d)),
+    /// then rotated, its halves paired, by the rows `positions` (batch or 1, seq) name of `cos`
+    /// and `sin` (positions, rotary / 2). One kernel where [`norm_rope_fused`] says so; Burn's
+    /// `rms_norm` then its `rotary_encoding` otherwise.
+    pub fn norm_rope<const W: usize>(
+        x: Tensor<4>,
+        weight: Tensor<W>,
+        epsilon: f64,
+        cos: Tensor<2>,
+        sin: Tensor<2>,
+        positions: Tensor<2, Int>,
+    ) -> Tensor<4> {
+        if norm_rope_fused(&x, &weight, &cos, &sin, &positions) {
+            #[allow(clippy::cast_possible_truncation)]
+            return crate::gpu::norm_rope(x, weight, cos, sin, positions, epsilon as f32);
+        }
+        crate::norm_rope_composed(x, weight, epsilon, cos, sin, positions)
+    }
+}
+
+/// [`norm_rope`] as Burn's ops: `rms_norm`, by a weight of ones then the heads' rows where there
+/// is one a head, then `rotary_encoding`.
+fn norm_rope_composed<const W: usize>(
+    x: Tensor<4>,
+    weight: Tensor<W>,
+    epsilon: f64,
+    cos: Tensor<2>,
+    sin: Tensor<2>,
+    positions: Tensor<2, Int>,
+) -> Tensor<4> {
+    use burn::tensor::module::{RotaryPairing, rms_norm, rotary_encoding};
+    let [_, _, _, dim] = x.dims();
+    let normed = match weight.dims()[..] {
+        [_] => rms_norm(x, weight.reshape([dim]), epsilon),
+        [1, _] => rms_norm(x, weight.reshape([dim]), epsilon),
+        [rows, _] => {
+            let ones = Tensor::<1>::ones([dim], &x.device()).cast(x.dtype());
+            rms_norm(x, ones, epsilon) * weight.reshape([1, rows, 1, dim])
+        }
+        _ => panic!(
+            "a norm weight of (d) or (heads, d), not {:?}",
+            weight.dims()
+        ),
+    };
+    rotary_encoding(normed, cos, sin, positions, RotaryPairing::Halves)
 }
 
 #[cfg(not(feature = "gpu"))]
@@ -492,6 +566,30 @@ mod gpu_api {
         _dtype: DType,
     ) -> Tensor<2> {
         panic!("{NO_KERNELS}")
+    }
+
+    /// Whether [`norm_rope`] runs as one kernel: never, without a GPU backend feature.
+    pub fn norm_rope_fused<const W: usize>(
+        _x: &Tensor<4>,
+        _weight: &Tensor<W>,
+        _cos: &Tensor<2>,
+        _sin: &Tensor<2>,
+        _positions: &Tensor<2, Int>,
+    ) -> bool {
+        false
+    }
+
+    /// Qwen3's query and key norm then `RoPE`, as Burn's `rms_norm` then its
+    /// `rotary_encoding`, without a GPU backend feature.
+    pub fn norm_rope<const W: usize>(
+        x: Tensor<4>,
+        weight: Tensor<W>,
+        epsilon: f64,
+        cos: Tensor<2>,
+        sin: Tensor<2>,
+        positions: Tensor<2, Int>,
+    ) -> Tensor<4> {
+        crate::norm_rope_composed(x, weight, epsilon, cos, sin, positions)
     }
 }
 

@@ -456,4 +456,136 @@ mod gpu {
             assert_eq!(got, want, "{kind:?} embedding");
         }
     }
+
+    /// Operands the routine does not take are composed on the backend rather than refused:
+    /// positions of `i16`, which the routine does not read, give what Burn's ops give.
+    #[test]
+    fn the_norm_rope_op_composes_what_the_routine_does_not_take() {
+        let device = device();
+        if !device.supports_dtype(DType::I16) {
+            eprintln!("skipped: the device holds no i16");
+            return;
+        }
+        let (heads, seq, dim, table) = (4, 3, 64, 16);
+        let wave =
+            |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * f).sin()).collect() };
+        let x = Tensor::<4>::from_data(
+            TensorData::new(wave(heads * seq * dim, 0.37), [1, heads, seq, dim]),
+            &device,
+        );
+        let weight = Tensor::<2>::from_data(
+            TensorData::new(
+                wave(heads * dim, 0.11)
+                    .iter()
+                    .map(|v| 1.0 + v / 2.0)
+                    .collect(),
+                [heads, dim],
+            ),
+            &device,
+        );
+        let angles = Tensor::<2>::from_data(
+            TensorData::new(wave(table * dim / 2, 0.73), [table, dim / 2]),
+            &device,
+        )
+        .mul_scalar(3.0);
+        let (cos, sin) = (angles.clone().cos(), angles.sin());
+        let positions =
+            Tensor::<2, Int>::from_data(TensorData::new(vec![5i64, 0, 11], [1, seq]), &device)
+                .cast(burn::tensor::IntDType::I16);
+        assert!(!norm_rope_fused(&x, &weight, &cos, &sin, &positions));
+
+        let got = crate::gpu::norm_rope(
+            x.clone(),
+            weight.clone(),
+            cos.clone(),
+            sin.clone(),
+            positions.clone(),
+            1e-6,
+        );
+        let want = crate::norm_rope_composed(x, weight, 1e-6, cos, sin, positions);
+        got.into_data()
+            .assert_approx_eq::<f32>(&want.into_data(), burn::tensor::Tolerance::default());
+    }
+
+    /// One kernel normalizes and turns the heads as Burn's `rms_norm` then `rotary_encoding` do:
+    /// a decode step's query heads by the query norm, its 24 packed query and key heads by a
+    /// weight a head, and a prompt's heads, in f32 and in f16, at positions read on the device.
+    #[test]
+    fn the_norm_rope_kernel_is_the_norm_then_the_rotation() {
+        let device = device();
+        let mut rng = Rng(0x0005_eed5);
+        let mut uniform = |n: usize, low: f32, high: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| low + (high - low) * f32::from(rng.byte()) / 255.0)
+                .collect()
+        };
+        let (dim, table) = (128, 40);
+        let angles = uniform(table * dim / 2, -3.0, 3.0);
+        for dtype in [DType::F32, DType::F16] {
+            let tensor = |values: Vec<f32>, shape: Vec<usize>| {
+                Tensor::<4>::from_data(
+                    TensorData::new(values, [shape[0], shape[1], shape[2], shape[3]]),
+                    &device,
+                )
+                .cast(dtype)
+            };
+            let cos = Tensor::<2>::from_data(
+                TensorData::new(angles.iter().map(|a| a.cos()).collect(), [table, dim / 2]),
+                &device,
+            )
+            .cast(dtype);
+            let sin = Tensor::<2>::from_data(
+                TensorData::new(angles.iter().map(|a| a.sin()).collect(), [table, dim / 2]),
+                &device,
+            )
+            .cast(dtype);
+            for (heads, seq, per_head) in [(16, 1, false), (24, 1, true), (4, 9, false)] {
+                let x = tensor(
+                    uniform(heads * seq * dim, -2.0, 2.0),
+                    vec![1, heads, seq, dim],
+                );
+                let rows = if per_head { heads } else { 1 };
+                let weight = Tensor::<2>::from_data(
+                    TensorData::new(uniform(rows * dim, 0.5, 1.5), [rows, dim]),
+                    &device,
+                )
+                .cast(dtype);
+                let positions = Tensor::<2, Int>::from_data(
+                    TensorData::new(
+                        (0..seq).map(|i| ((7 * i + 3) % table) as u32).collect(),
+                        [1, seq],
+                    ),
+                    (&device, DType::U32),
+                );
+                assert!(norm_rope_fused(&x, &weight, &cos, &sin, &positions));
+                let fused = norm_rope(
+                    x.clone(),
+                    weight.clone(),
+                    1e-6,
+                    cos.clone(),
+                    sin.clone(),
+                    positions.clone(),
+                );
+                let composed =
+                    crate::norm_rope_composed(x, weight, 1e-6, cos.clone(), sin.clone(), positions);
+                let got = fused
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let want = composed
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let tolerance = if dtype == DType::F16 { 1e-2 } else { 1e-4 };
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tolerance * w.abs().max(1.0),
+                        "{dtype:?} {heads} heads of {seq}, {i}: {g} {w}"
+                    );
+                }
+            }
+        }
+    }
 }
