@@ -49,6 +49,39 @@ const DEPTHWISE_4X2_SCALAR: DepthwiseStrategy = DepthwiseStrategy::Fixed(Depthwi
     lines: 1,
 });
 
+/// PROBE ONLY (not for upstream): run one named candidate directly, bypassing autotune.
+fn conv_probe<const N: usize>(
+    name: &str,
+    input: CubeTensor,
+    weight: CubeTensor,
+    bias: Option<CubeTensor>,
+    options: ConvOptions<N>,
+) -> Result<CubeTensor, cubek::convolution::components::ConvSetupError> {
+    let (i, w, b, o) = (input, weight, bias, options);
+    match name {
+        "conv_direct" => conv_direct::<N>(i, w, b, o),
+        "conv_depthwise" => conv_depthwise::<N>(i, w, b, o, DepthwiseStrategy::Routine),
+        "conv_depthwise_8x4_lined" => conv_depthwise::<N>(i, w, b, o, DEPTHWISE_8X4_LINED),
+        "conv_depthwise_2x4_scalar" => conv_depthwise::<N>(i, w, b, o, DEPTHWISE_2X4_SCALAR),
+        "conv_depthwise_8x2_lined" => conv_depthwise::<N>(i, w, b, o, DEPTHWISE_8X2_LINED),
+        "conv_depthwise_4x2_scalar" => conv_depthwise::<N>(i, w, b, o, DEPTHWISE_4X2_SCALAR),
+        "conv_im2col_1x1" => conv_im2col_1x1::<N>(i, w, b, o),
+        "conv_im2col_gather" => conv_im2col::<N>(i, w, b, o),
+        "conv_unit_narrow" => conv_unit(i, w, b, o, UnitStrategy::Fixed(UnitTiling::NARROW)),
+        "conv_unit_balanced" => conv_unit(i, w, b, o, UnitStrategy::Fixed(UnitTiling::BALANCED)),
+        "conv_unit_wide" => conv_unit(i, w, b, o, UnitStrategy::Fixed(UnitTiling::WIDE)),
+        "conv_unit_deep" => conv_unit(i, w, b, o, UnitStrategy::Fixed(UnitTiling::DEEP)),
+        "conv_unit_tall" => conv_unit(i, w, b, o, UnitStrategy::Fixed(UnitTiling::TALL)),
+        "simple_sync_cmma" => conv_gemm_simple_sync(i, w, b, o, AcceleratedTileKind::Cmma),
+        "simple_sync_mma" => conv_gemm_simple_sync(i, w, b, o, AcceleratedTileKind::Mma),
+        "simple_async_cmma" => conv_gemm_simple_async(i, w, b, o, AcceleratedTileKind::Cmma),
+        "simple_async_mma" => conv_gemm_simple_async(i, w, b, o, AcceleratedTileKind::Mma),
+        "simple_tma_cmma" => conv_gemm_simple_tma(i, w, b, o, AcceleratedTileKind::Cmma),
+        "simple_tma_mma" => conv_gemm_simple_tma(i, w, b, o, AcceleratedTileKind::Mma),
+        other => panic!("PROBE unknown candidate {other}"),
+    }
+}
+
 /// Executes autotune on convolution operations
 pub fn conv_autotune<const N: usize>(
     input: CubeTensor,
@@ -56,6 +89,15 @@ pub fn conv_autotune<const N: usize>(
     bias: Option<CubeTensor>,
     options: ConvOptions<N>,
 ) -> CubeTensor {
+    if let Ok(name) = std::env::var("BURN_CONV_PROBE_ONLY") {
+        match conv_probe::<N>(&name, input, weight, bias, options) {
+            Ok(out) => return out,
+            Err(err) => {
+                eprintln!("PROBE_DECLINED {name}: {err:?}");
+                std::process::exit(42);
+            }
+        }
+    }
     let client = input.client.clone();
 
     static TUNER: LocalTuner<CubeAutotuneKey, CubeTuneId> = local_tuner!();
