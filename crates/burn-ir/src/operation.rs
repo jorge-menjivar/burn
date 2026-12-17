@@ -2167,6 +2167,10 @@ pub struct AttentionOpIr {
     /// How many positions an attention over a key/value cache attends, as its caller buckets it:
     /// present exactly where `lengths` is.
     pub depth: Option<usize>,
+    /// The keys of the queries' own positions, appended past a key/value cache's.
+    pub appended_key: Option<TensorIr>,
+    /// The values of the queries' own positions: present exactly where `appended_key` is.
+    pub appended_value: Option<TensorIr>,
     pub options: AttentionOptionsIr,
     pub out: TensorIr,
 }
@@ -4252,7 +4256,9 @@ impl ModuleOperationIr {
                     .chain(&repr.mask)
                     .chain(&repr.attn_bias)
                     .chain(&repr.lengths)
-                    .chain(&repr.pages),
+                    .chain(&repr.pages)
+                    .chain(&repr.appended_key)
+                    .chain(&repr.appended_value),
             ),
             ModuleOperationIr::AttentionWithLogsumexp(repr) => {
                 Box::new([&repr.query, &repr.key, &repr.value].into_iter())
@@ -4698,6 +4704,12 @@ impl ModuleOperationIr {
                 if let Some(pages) = &mut repr.pages {
                     pages.mark_read_only(nodes, &mut output);
                 }
+                if let Some(key) = &mut repr.appended_key {
+                    key.mark_read_only(nodes, &mut output);
+                }
+                if let Some(value) = &mut repr.appended_value {
+                    value.mark_read_only(nodes, &mut output);
+                }
             }
             ModuleOperationIr::AttentionWithLogsumexp(repr) => {
                 repr.query.mark_read_only(nodes, &mut output);
@@ -5072,6 +5084,12 @@ impl ModuleOperationIr {
                 }
                 if let Some(pages) = &mut repr.pages {
                     v.visit_tensor_mut(pages);
+                }
+                if let Some(key) = &mut repr.appended_key {
+                    v.visit_tensor_mut(key);
+                }
+                if let Some(value) = &mut repr.appended_value {
+                    v.visit_tensor_mut(value);
                 }
                 v.visit_tensor_mut(&mut repr.out);
                 if let Some(scale) = &mut repr.options.scale {

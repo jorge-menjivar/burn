@@ -114,8 +114,9 @@ pub fn attention_fallback<B: Backend>(
 /// The key/value cache an [attention](crate::ops::ModuleOps::attention) reads its keys and values
 /// from, held at a fixed capacity so that its shapes stay the same as it fills.
 pub struct AttentionCache<B: Backend> {
-    /// `[batch_size]`, the positions each sequence attends: at most the capacity and, for a causal
-    /// or windowed call, at least `seq_len_q`. Read on the device, never checked on the host.
+    /// `[batch_size]`, the cached positions each sequence attends: at most the capacity and, for a
+    /// causal or windowed call without [appended](Self::appended) keys, at least `seq_len_q`;
+    /// with them, any number down to zero. Read on the device, never checked on the host.
     pub lengths: IntTensor<B>,
     /// `[batch_size, pages_per_sequence]`: position `s` of sequence `b` is at position
     /// `s % page_size` of page `pages[b, s / page_size]`. With it, the key and the value are pools
@@ -123,11 +124,49 @@ pub struct AttentionCache<B: Backend> {
     /// `pages_per_sequence · page_size`; without it, they are `[batch_size, num_kv_heads,
     /// capacity, dim]`.
     pub pages: Option<IntTensor<B>>,
-    /// How many positions the call attends, at least `lengths[b]` for every sequence, as its
-    /// caller buckets it: the host's value of what `lengths` holds on the device, which a backend
-    /// may choose its kernel by. Every call of one depth is the same launch, so a caller that
-    /// replays a recorded launch keeps one recording per depth.
+    /// How many cached positions the call attends, at least `lengths[b]` for every sequence, as
+    /// its caller buckets it: the host's value of what `lengths` holds on the device, which a
+    /// backend may choose its kernel by. Every call of one depth is the same launch, so a caller
+    /// that replays a recorded launch keeps one recording per depth. Like `lengths`, it does not
+    /// count the appended keys.
     pub depth: usize,
+    /// The keys and values of the call's own positions, where the cache does not hold them yet
+    /// ([`AppendedKeys`]): each sequence then attends its `lengths[b]` cached positions and
+    /// these after them.
+    pub appended: Option<AppendedKeys<B>>,
+}
+
+/// The keys and values of an attention's own query positions, which follow each sequence's
+/// `lengths[b]` cached positions and which the caller writes into its cache after the call: what
+/// a decode step attends when the cache is only written between steps, as a recorded step's is.
+///
+/// Query `q` is at position `lengths[b] + q` of its sequence: it sees every cached position, and,
+/// of the appended ones, those up to its own where the call is causal, every one otherwise; a
+/// sliding window ends at its own position. `lengths[b]` then counts the cached positions alone,
+/// and may be zero.
+pub struct AppendedKeys<B: Backend> {
+    /// `[batch_size, num_kv_heads, seq_len_q, head_dim]`.
+    pub key: FloatTensor<B>,
+    /// `[batch_size, num_kv_heads, seq_len_q, val_dim]`.
+    pub value: FloatTensor<B>,
+}
+
+impl<B: Backend> Clone for AppendedKeys<B> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            value: self.value.clone(),
+        }
+    }
+}
+
+impl<B: Backend> core::fmt::Debug for AppendedKeys<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AppendedKeys")
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .finish()
+    }
 }
 
 impl<B: Backend> Clone for AttentionCache<B> {
@@ -136,6 +175,7 @@ impl<B: Backend> Clone for AttentionCache<B> {
             lengths: self.lengths.clone(),
             pages: self.pages.clone(),
             depth: self.depth,
+            appended: self.appended.clone(),
         }
     }
 }
@@ -146,13 +186,15 @@ impl<B: Backend> core::fmt::Debug for AttentionCache<B> {
             .field("lengths", &self.lengths)
             .field("pages", &self.pages)
             .field("depth", &self.depth)
+            .field("appended", &self.appended)
             .finish()
     }
 }
 
-/// [`attention_fallback`] over a key/value `cache`: the pages gathered into one sequence each,
-/// then [`attention_fallback`] over the whole capacity, the positions past each sequence's length
-/// hidden with `mask`, and the causal edge and the window placed at each query's own position.
+/// [`attention_fallback`] over a key/value `cache`: the pages gathered into one sequence each, the
+/// appended keys and values placed after the capacity where the cache has some, then
+/// [`attention_fallback`] over them all, the positions past each sequence's length hidden with
+/// `mask`, and the causal edge and the window placed at each query's own position.
 pub fn attention_fallback_over_cache<B: Backend>(
     query: FloatTensor<B>,
     key: FloatTensor<B>,
@@ -162,15 +204,42 @@ pub fn attention_fallback_over_cache<B: Backend>(
     cache: AttentionCache<B>,
     options: AttentionModuleOptions,
 ) -> FloatTensor<B> {
-    let AttentionCache { lengths, pages, .. } = cache;
-    let cache = AttendedCache::<B>::new(key, value, pages);
+    let AttentionCache {
+        lengths,
+        pages,
+        appended,
+        ..
+    } = cache;
+    let cache = AttendedCache::<B>::new(key, value, pages, appended);
     let hidden = cache.hidden_keys(&query, lengths, &options);
+    // The mask and the bias span the capacity: an appended key is neither hidden nor biased.
+    let scores = hidden.shape();
+    let [batch, heads, seq_q, _] = scores.dims::<4>();
+    let over_capacity = Shape::new([batch, heads, seq_q, cache.capacity]);
+    let appended = Shape::new([batch, heads, seq_q, cache.appended]);
     let hidden = match mask {
         Some(mask) => {
-            let scores = hidden.shape();
-            B::bool_or(hidden, B::bool_expand(mask, scores))
+            let mask = B::bool_expand(mask, over_capacity.clone());
+            let mask = match cache.appended {
+                0 => mask,
+                _ => {
+                    let settings = get_or_init_device_settings::<B>(&query.device());
+                    let seen =
+                        B::bool_zeros(appended.clone(), &query.device(), settings.bool_dtype);
+                    B::bool_cat(alloc::vec![mask, seen], 3)
+                }
+            };
+            B::bool_or(hidden, mask)
         }
         None => hidden,
+    };
+    let attn_bias = match (attn_bias, cache.appended) {
+        (Some(bias), 1..) => {
+            let bias = B::float_expand(bias, over_capacity);
+            let unbiased = B::float_zeros(appended, &query.device(), bias.dtype().into());
+            Some(B::float_cat(alloc::vec![bias, unbiased], 3))
+        }
+        (bias, _) => bias,
     };
     let options = AttentionModuleOptions {
         is_causal: false,
@@ -187,22 +256,47 @@ pub fn attention_fallback_over_cache<B: Backend>(
     )
 }
 
-/// The keys and values a cache holds, one sequence each, as [`attention_fallback`] reads them:
-/// `[batch_size, num_kv_heads, capacity, dim]`.
+/// The keys and values a cache holds, one sequence each, then those appended after them, as
+/// [`attention_fallback`] reads them: `[batch_size, num_kv_heads, capacity + appended, dim]`.
 struct AttendedCache<B: Backend> {
     key: FloatTensor<B>,
     value: FloatTensor<B>,
+    /// The cache's positions, before the appended ones.
+    capacity: usize,
+    /// The positions appended after the cache's.
+    appended: usize,
 }
 
 impl<B: Backend> AttendedCache<B> {
-    /// The cache of `key` and `value`, gathered from their pools where `pages` names pages.
-    fn new(key: FloatTensor<B>, value: FloatTensor<B>, pages: Option<IntTensor<B>>) -> Self {
-        match pages {
-            Some(pages) => Self {
-                key: Self::sequences(key, pages.clone()),
-                value: Self::sequences(value, pages),
+    /// The cache of `key` and `value`, gathered from their pools where `pages` names pages, and
+    /// `appended` placed after it.
+    fn new(
+        key: FloatTensor<B>,
+        value: FloatTensor<B>,
+        pages: Option<IntTensor<B>>,
+        appended: Option<AppendedKeys<B>>,
+    ) -> Self {
+        let (key, value) = match pages {
+            Some(pages) => (
+                Self::sequences(key, pages.clone()),
+                Self::sequences(value, pages),
+            ),
+            None => (key, value),
+        };
+        let capacity = key.shape()[2];
+        match appended {
+            Some(appended) => Self {
+                appended: appended.key.shape()[2],
+                key: B::float_cat(alloc::vec![key, appended.key], 2),
+                value: B::float_cat(alloc::vec![value, appended.value], 2),
+                capacity,
             },
-            None => Self { key, value },
+            None => Self {
+                key,
+                value,
+                capacity,
+                appended: 0,
+            },
         }
     }
 
@@ -224,9 +318,11 @@ impl<B: Backend> AttendedCache<B> {
         )
     }
 
-    /// `[batch_size, num_heads, seq_len_q, capacity]`, `true` where a query does not see a key:
-    /// past its sequence's length, and, causal or windowed, past the query's own position
-    /// `lengths[b] - seq_len_q + q` or before its window's start.
+    /// `[batch_size, num_heads, seq_len_q, capacity + appended]`, `true` where a query does not
+    /// see a key: a cached one past its sequence's length, and, causal or windowed, one past the
+    /// query's own position or before its window's start. The query's own position is
+    /// `lengths[b] - seq_len_q + q`, or `lengths[b] + q` where the keys are appended, the
+    /// appended key `i` at position `lengths[b] + i`.
     fn hidden_keys(
         &self,
         query: &FloatTensor<B>,
@@ -236,28 +332,46 @@ impl<B: Backend> AttendedCache<B> {
         let device = query.device();
         let settings = get_or_init_device_settings::<B>(&device);
         let [batch, heads, seq_q, _] = query.shape().dims::<4>();
-        let capacity = self.key.shape()[2];
-        let scores = Shape::new([batch, heads, seq_q, capacity]);
-        let keys = B::int_reshape(
-            B::int_arange(0..capacity as i64, &device, settings.int_dtype),
-            Shape::new([1, 1, 1, capacity]),
+        let keys = self.capacity + self.appended;
+        let scores = Shape::new([batch, heads, seq_q, keys]);
+        let indices = B::int_reshape(
+            B::int_arange(0..keys as i64, &device, settings.int_dtype),
+            Shape::new([1, 1, 1, keys]),
         );
         let lengths = B::int_reshape(
             B::int_cast(lengths, settings.int_dtype),
             Shape::new([batch, 1, 1, 1]),
         );
+        let cached = B::int_lower_elem(
+            indices.clone(),
+            (self.capacity as i64).into(),
+            settings.bool_dtype,
+        );
         let past_length = B::bool_expand(
-            B::int_greater_equal(keys.clone(), lengths.clone(), settings.bool_dtype),
+            B::bool_and(
+                B::int_greater_equal(indices.clone(), lengths.clone(), settings.bool_dtype),
+                cached.clone(),
+            ),
             scores.clone(),
         );
         if !options.is_causal && options.sliding_window.is_none() {
             return past_length;
         }
+        // An appended key sits at `lengths[b] + i`, `capacity + i` along the keys.
+        let keys = match self.appended {
+            0 => indices,
+            _ => {
+                let appended = B::bool_into_int(B::bool_not(cached), settings.int_dtype);
+                let offset = B::int_sub_scalar(lengths.clone(), (self.capacity as i64).into());
+                B::int_add(indices, B::int_mul(appended, offset))
+            }
+        };
         let queries = B::int_reshape(
             B::int_arange(0..seq_q as i64, &device, settings.int_dtype),
             Shape::new([1, 1, seq_q, 1]),
         );
-        let own = B::int_add(B::int_sub_scalar(lengths, (seq_q as i64).into()), queries);
+        let first = self.appended as i64 - seq_q as i64;
+        let own = B::int_add(B::int_add_scalar(lengths, first.into()), queries);
         let newer = B::bool_expand(
             B::int_lower(own.clone(), keys.clone(), settings.bool_dtype),
             scores.clone(),

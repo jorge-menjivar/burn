@@ -1,4 +1,5 @@
 use crate::bridge::{BasicOps, Ordered};
+use crate::module::AppendedKeys;
 use crate::ops::{AttentionModuleOptions, CausalAlignment, Interpolate3dOptions, InterpolateMode};
 use crate::{Bool, DType, Device, Int, Shape, Slice, Tensor};
 use alloc::format;
@@ -1846,6 +1847,7 @@ impl TensorCheck {
         value: &Tensor<4>,
         pages: Option<&Tensor<2, Int>>,
         lengths: &Tensor<1, Int>,
+        appended: Option<&AppendedKeys>,
         options: &AttentionModuleOptions,
     ) -> Self {
         let ops = "attention";
@@ -1915,9 +1917,38 @@ impl TensorCheck {
         if options.causal_alignment != CausalAlignment::BottomRight {
             check = check.register(
                 ops,
-                TensorError::new("The queries over a cache are its last attended positions.")
+                TensorError::new("The queries over a cache are the last positions it attends.")
                     .details("Got a top-left causal alignment; use CausalAlignment::BottomRight."),
             );
+        }
+        if let Some(AppendedKeys {
+            key: appended_key,
+            value: appended_value,
+        }) = appended
+        {
+            check = check.binary_ops_device(ops, &query.device(), &appended_key.device());
+            check = check.binary_ops_device(ops, &query.device(), &appended_value.device());
+            check = check.binary_ops_float_dtype(ops, key, appended_key);
+            check = check.binary_ops_float_dtype(ops, value, appended_value);
+            let seq_q = query.dims()[2];
+            let val_dim = value.dims()[3];
+            if appended_key.dims() != [batch, kv_heads, seq_q, head_dim]
+                || appended_value.dims() != [batch, kv_heads, seq_q, val_dim]
+            {
+                check = check.register(
+                    ops,
+                    TensorError::new(
+                        "The appended keys and values hold one position per query of each \
+                         sequence's key/value heads.",
+                    )
+                    .details(format!(
+                        "Expected [{batch}, {kv_heads}, {seq_q}, {head_dim}] and \
+                         [{batch}, {kv_heads}, {seq_q}, {val_dim}], got {:?} and {:?}.",
+                        appended_key.dims(),
+                        appended_value.dims()
+                    )),
+                );
+            }
         }
 
         check
@@ -2175,6 +2206,28 @@ mod tests {
     #[should_panic(expected = "unsqueezed rank must be greater")]
     fn unsqueeze_dim_same_rank() {
         check!(TensorCheck::unsqueeze_dim::<3, 3>(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "do not have the same dtype")]
+    fn attention_cache_appended_key_dtype_mismatch_panics() {
+        let device = Default::default();
+        let query = Tensor::<4>::ones([1, 2, 1, 4], &device);
+        let cache = Tensor::<4>::ones([1, 1, 8, 4], &device);
+        let lengths = Tensor::<1, Int>::from_data([3], &device);
+        let appended = AppendedKeys {
+            key: Tensor::<4>::ones([1, 1, 1, 4], &device).cast(DType::F16),
+            value: Tensor::<4>::ones([1, 1, 1, 4], &device),
+        };
+        check!(TensorCheck::attention_cache(
+            &query,
+            &cache,
+            &cache,
+            None,
+            &lengths,
+            Some(&appended),
+            &AttentionModuleOptions::default(),
+        ));
     }
 
     #[test]

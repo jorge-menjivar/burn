@@ -1,4 +1,4 @@
-pub use super::attention::AttentionCache;
+pub use super::attention::{AppendedKeys, AttentionCache};
 use super::{attention, conv, ctc, linear, pool};
 use crate::ops::unfold::{create_unfolding_weight, unfold4d_using_conv2d};
 use crate::tensor::{BoolTensor, FloatTensor, IntTensor};

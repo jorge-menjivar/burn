@@ -52,6 +52,7 @@ pub fn attention(
                 &value,
                 attn_bias.is_some(),
                 mask.is_some() && cache.is_some(),
+                cache.as_ref().and_then(|cache| cache.appended.as_ref()),
                 &options,
             ) =>
         {

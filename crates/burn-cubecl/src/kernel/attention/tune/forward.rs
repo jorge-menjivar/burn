@@ -1,5 +1,5 @@
-//! Choosing an attention's routine by measurement, in one of two autotunes: a call of many query
-//! positions, and a call of one.
+//! Choosing an attention's routine by measurement, in one of three autotunes: a call of many query
+//! positions, a call of one, and a call whose own keys are appended past its cache.
 
 use super::super::ArrivalCounterReserver;
 use crate::tune::{
@@ -31,11 +31,12 @@ impl AttentionAutotuneGroups {
     ///
     /// # Guarantees
     ///
-    /// Returns `self.decode` for [`AttentionRace::OneQuery`] and `self.prefill` for
-    /// [`AttentionRace::ManyQueries`].
+    /// Returns `self.decode` for [`AttentionRace::OneQuery`] and for
+    /// [`AttentionRace::AppendedKeys`], a decode step that stores its keys after it attends, and
+    /// `self.prefill` for [`AttentionRace::ManyQueries`].
     pub fn of(self, race: AttentionRace) -> GroupPriority {
         match race {
-            AttentionRace::OneQuery => self.decode,
+            AttentionRace::OneQuery | AttentionRace::AppendedKeys => self.decode,
             AttentionRace::ManyQueries => self.prefill,
         }
     }
@@ -90,6 +91,7 @@ impl AttentionAutotune {
 
 static PREFILL_TUNER: LocalTuner<AttentionKey, CubeTuneId> = local_tuner!("prefill");
 static DECODE_TUNER: LocalTuner<AttentionKey, CubeTuneId> = local_tuner!("decode");
+static APPENDED_TUNER: LocalTuner<AttentionKey, CubeTuneId> = local_tuner!("appended");
 
 fn launch_tuned_race(
     groups: AttentionAutotuneGroups,
@@ -106,11 +108,12 @@ fn launch_tuned_race(
         tensors,
         device: device.clone(),
         depth_count,
-        keep_arrivals: race == AttentionRace::OneQuery,
+        keep_arrivals: race != AttentionRace::ManyQueries,
     };
     let tuner = match race {
         AttentionRace::ManyQueries => &PREFILL_TUNER,
         AttentionRace::OneQuery => &DECODE_TUNER,
+        AttentionRace::AppendedKeys => &APPENDED_TUNER,
     };
     let tunables = tuner.init(&id, move || tunables(race, &predictor, routines));
     tuner.execute(&id, &client, tunables, inputs);
@@ -226,6 +229,10 @@ fn kernels_for_race(race: AttentionRace, predictor: &Predictor) -> Vec<Attention
             HypercubeShufflePartial,
             CubeShuffle,
         ],
+        // Only the partial routines' split-keys merge attends appended keys.
+        AttentionRace::AppendedKeys => {
+            return vec![HypercubeShufflePartial, HypercubeFragmentPartial];
+        }
     };
     if predictor.hardware().plane_dim().is_err() {
         kernels.push(Unit);
@@ -257,7 +264,7 @@ fn tunables(
     }
     autotune
         .prioritized(&routines, launchers, AttentionCandidateLauncher::launch)
-        .floor(unit_lead())
+        .floor(lead_floor(race))
         .finish()
 }
 
@@ -272,15 +279,29 @@ fn one_query_roofline(_key: &AttentionKey, inputs: &AttentionTuneInputs) -> Roof
     }
 }
 
-/// Both autotunes' floor: the unit kernel's lead.
-fn unit_lead() -> Tunable<AttentionKey, AttentionTuneInputs, ()> {
-    Tunable::new("unit-attention-lead", |inputs: AttentionTuneInputs| {
-        let attention = Attention::new(AttentionStrategy::Specific(AttentionKernel::Unit));
+/// An autotune's floor: the unit kernel's lead, or, over appended keys, which the unit kernel
+/// declines, the race's own lead.
+fn lead_floor(race: AttentionRace) -> Tunable<AttentionKey, AttentionTuneInputs, ()> {
+    match race {
+        AttentionRace::AppendedKeys => kernel_lead("appended-keys-attention-lead", race.lead()),
+        AttentionRace::OneQuery | AttentionRace::ManyQueries => {
+            kernel_lead("unit-attention-lead", AttentionKernel::Unit)
+        }
+    }
+}
+
+/// `kernel`'s lead, named `name`.
+fn kernel_lead(
+    name: &'static str,
+    kernel: AttentionKernel,
+) -> Tunable<AttentionKey, AttentionTuneInputs, ()> {
+    Tunable::new(name, move |inputs: AttentionTuneInputs| {
+        let attention = Attention::new(AttentionStrategy::Specific(kernel));
         let bytes = attention.workspace_bytes(&inputs.tensors);
         let tensors = attach_workspace(inputs, bytes)?;
         attention
             .execute(&tensors)
-            .map_err(|why| format!("the unit routine's lead does not serve this problem: {why:?}"))
+            .map_err(|why| format!("{kernel:?}'s lead does not serve this problem: {why:?}"))
     })
 }
 
@@ -413,6 +434,7 @@ mod tests {
             visibility,
             ScoreScale::Standard,
             None,
+            false,
             false,
             false,
             QueryLayout::Dense {

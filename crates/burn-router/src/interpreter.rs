@@ -2171,6 +2171,14 @@ impl<B: IrBackend> TensorInterpreter<B> {
                             lengths: handles.get_int_tensor::<B>(lengths),
                             pages: desc.pages.as_ref().map(|p| handles.get_int_tensor::<B>(p)),
                             depth,
+                            appended: desc
+                                .appended_key
+                                .as_ref()
+                                .zip(desc.appended_value.as_ref())
+                                .map(|(key, value)| burn_backend::ops::AppendedKeys {
+                                    key: handles.get_float_tensor::<B>(key),
+                                    value: handles.get_float_tensor::<B>(value),
+                                }),
                         });
 
                     let output = B::attention(

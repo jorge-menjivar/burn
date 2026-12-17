@@ -560,6 +560,8 @@ impl TensorShardings<'_> {
             .into_iter()
             .chain(desc.mask.as_ref())
             .chain(desc.attn_bias.as_ref())
+            .chain(desc.appended_key.as_ref())
+            .chain(desc.appended_value.as_ref())
             .collect();
         let shapes: OpInputs<_> = attended.iter().map(|input| &input.shape).collect();
         let heads = rule.sharding(&shapes);

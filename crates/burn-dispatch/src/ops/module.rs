@@ -1,7 +1,7 @@
 use burn_backend::{
     IntDType,
     ops::{
-        AttentionBackward, AttentionCache, BatchNormTrain, BatchNormTrainBackward,
+        AppendedKeys, AttentionBackward, AttentionCache, BatchNormTrain, BatchNormTrainBackward,
         DeformConv2dBackward, MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward,
         MaxPool2dWithIndices, MaxPool3dBackward, MaxPool3dWithIndices, ModuleOps,
     },
@@ -688,16 +688,31 @@ impl ModuleOps<Self> for Dispatch {
         cache: Option<AttentionCache<Self>>,
         options: burn_backend::ops::AttentionModuleOptions,
     ) -> FloatTensor<Self> {
-        let (lengths, pages, depth) = match cache {
+        let (lengths, pages, depth, appended) = match cache {
             Some(AttentionCache {
                 lengths,
                 pages,
                 depth,
-            }) => (Some(lengths), pages, Some(depth)),
-            None => (None, None, None),
+                appended,
+            }) => (Some(lengths), pages, Some(depth), appended),
+            None => (None, None, None, None),
+        };
+        let (appended_key, appended_value) = match appended {
+            Some(AppendedKeys { key, value }) => (Some(key), Some(value)),
+            None => (None, None),
         };
         Self::attention_dispatch(
-            query, key, value, mask, attn_bias, lengths, pages, depth, options,
+            query,
+            key,
+            value,
+            mask,
+            attn_bias,
+            lengths,
+            pages,
+            depth,
+            appended_key,
+            appended_value,
+            options,
         )
     }
 
@@ -953,12 +968,18 @@ impl Dispatch {
         lengths: Option<IntTensor<Self>>,
         pages: Option<IntTensor<Self>>,
         depth: Option<usize>,
+        appended_key: Option<FloatTensor<Self>>,
+        appended_value: Option<FloatTensor<Self>>,
         options: burn_backend::ops::AttentionModuleOptions,
     ) -> FloatTensor<Self> {
+        let appended = appended_key
+            .zip(appended_value)
+            .map(|(key, value)| AppendedKeys { key, value });
         let cache = lengths.zip(depth).map(|(lengths, depth)| AttentionCache {
             lengths,
             pages,
             depth,
+            appended,
         });
         B::attention(query, key, value, mask, attn_bias, cache, options)
     }

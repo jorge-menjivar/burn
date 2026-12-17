@@ -1385,6 +1385,7 @@ pub fn attention(
             &value,
             cache.pages.as_ref(),
             &cache.lengths,
+            cache.appended.as_ref(),
             &options,
         ));
     }
@@ -1398,6 +1399,12 @@ pub fn attention(
             lengths: cache.lengths.primitive.into(),
             pages: cache.pages.map(|pages| pages.primitive.into()),
             depth: cache.depth,
+            appended: cache.appended.map(|AppendedKeys { key, value }| {
+                burn_backend::ops::AppendedKeys {
+                    key: key.primitive.into_float(),
+                    value: value.primitive.into_float(),
+                }
+            }),
         }),
         options,
     )))
@@ -1407,9 +1414,10 @@ pub fn attention(
 /// so that its shapes stay the same as it fills.
 #[derive(Clone, Debug)]
 pub struct AttentionCache {
-    /// `[batch_size]`, the positions each sequence attends: at most the capacity
-    /// (`pages_per_sequence · page_size` when paged) and, for a causal or windowed call, at least
-    /// `seq_len_q`. They are not checked, as reading them would wait on the device.
+    /// `[batch_size]`, the cached positions each sequence attends: at most the capacity
+    /// (`pages_per_sequence · page_size` when paged) and, for a causal or windowed call without
+    /// [appended](Self::appended) keys, at least `seq_len_q`; with them, any number down to zero.
+    /// They are not checked, as reading them would wait on the device.
     pub lengths: Tensor<1, Int>,
     /// `[batch_size, pages_per_sequence]`: position `s` of sequence `b` is at position
     /// `s % page_size` of page `pages[b, s / page_size]`. With it, the key and the value are
@@ -1417,10 +1425,25 @@ pub struct AttentionCache {
     /// `[num_pages, num_kv_heads, page_size, val_dim]`; without it, they are
     /// `[batch_size, num_kv_heads, capacity, dim]`.
     pub pages: Option<Tensor<2, Int>>,
-    /// How many positions the call attends, at least `lengths[b]` for every sequence, as its
-    /// caller buckets it: what `lengths` holds, known on the host without waiting on the device,
-    /// which a backend may choose its kernel by. Every call of one depth is the same launch.
+    /// How many cached positions the call attends, at least `lengths[b]` for every sequence, as
+    /// its caller buckets it: what `lengths` holds, known on the host without waiting on the
+    /// device, which a backend may choose its kernel by. Every call of one depth is the same
+    /// launch. Like `lengths`, it does not count the [appended](Self::appended) keys.
     pub depth: usize,
+    /// The keys and values of the call's own positions, where the cache does not hold them yet
+    /// ([`with_appended`](Self::with_appended)).
+    pub appended: Option<AppendedKeys>,
+}
+
+/// The keys and values of an [attention]'s own query positions, which follow each sequence's
+/// cached positions and which its caller writes into the [cache](AttentionCache) after the call
+/// ([`AttentionCache::with_appended`]).
+#[derive(Clone, Debug)]
+pub struct AppendedKeys {
+    /// `[batch_size, num_kv_heads, seq_len_q, head_dim]`, of the cache key's dtype.
+    pub key: Tensor<4>,
+    /// `[batch_size, num_kv_heads, seq_len_q, val_dim]`, of the cache value's dtype.
+    pub value: Tensor<4>,
 }
 
 impl AttentionCache {
@@ -1431,6 +1454,7 @@ impl AttentionCache {
             lengths,
             pages: None,
             depth,
+            appended: None,
         }
     }
 
@@ -1441,7 +1465,23 @@ impl AttentionCache {
             lengths,
             pages: Some(pages),
             depth,
+            appended: None,
         }
+    }
+
+    /// The same cache, each sequence then attending `key` and `value`, the keys and values of the
+    /// call's own positions, which follow its `lengths[b]` cached positions: what a decode step
+    /// attends when its caller writes them into the cache only after the call, as a recorded
+    /// step must, since the cache is only written between steps.
+    ///
+    /// Query `q` is then at position `lengths[b] + q`: it sees every cached position, and, of
+    /// the appended ones, those up to its own where the call is causal, every one otherwise. A
+    /// sliding window ends at its own position. `lengths` and `depth` then count the cached
+    /// positions alone, and `lengths` may be zero; a mask and an additive bias span the cache's
+    /// capacity alone, and neither hides nor biases an appended key.
+    pub fn with_appended(mut self, key: Tensor<4>, value: Tensor<4>) -> Self {
+        self.appended = Some(AppendedKeys { key, value });
+        self
     }
 }
 

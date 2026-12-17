@@ -4,7 +4,7 @@ use crate::{
 };
 use burn_backend::{
     ops::{
-        AttentionBackward, AttentionCache, AttentionModuleOptions, ConvOptions,
+        AppendedKeys, AttentionBackward, AttentionCache, AttentionModuleOptions, ConvOptions,
         ConvTransposeOptions, DeformConv2dBackward, DeformConvOptions, InterpolateOptions,
         MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward, MaxPool2dWithIndices,
         MaxPool3dBackward, MaxPool3dWithIndices, ModuleOps,
@@ -1959,6 +1959,14 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
                         lengths: handles.get_int_tensor::<B>(lengths),
                         pages: args.pages.as_ref().map(|p| handles.get_int_tensor::<B>(p)),
                         depth,
+                        appended: args
+                            .appended_key
+                            .as_ref()
+                            .zip(args.appended_value.as_ref())
+                            .map(|(key, value)| AppendedKeys {
+                                key: handles.get_float_tensor::<B>(key),
+                                value: handles.get_float_tensor::<B>(value),
+                            }),
                     });
 
                 let output = B::attention(
@@ -1978,17 +1986,23 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
         let streams = StreamId::current();
 
         let client = query.client.clone();
-        let (lengths, pages, depth) = match cache {
+        let (lengths, pages, depth, appended) = match cache {
             Some(AttentionCache {
                 lengths,
                 pages,
                 depth,
+                appended,
             }) => (
                 Some(lengths.into_ir()),
                 pages.map(|p| p.into_ir()),
                 Some(depth),
+                appended,
             ),
-            None => (None, None, None),
+            None => (None, None, None, None),
+        };
+        let (appended_key, appended_value) = match appended {
+            Some(AppendedKeys { key, value }) => (Some(key.into_ir()), Some(value.into_ir())),
+            None => (None, None),
         };
         let desc = AttentionOpIr::create(
             query.into_ir(),
@@ -1999,6 +2013,8 @@ impl<B: FusionBackend> ModuleOps<Fusion<B>> for Fusion<B> {
             lengths,
             pages,
             depth,
+            appended_key,
+            appended_value,
             options.into(),
             || client.create_empty_handle(),
         );

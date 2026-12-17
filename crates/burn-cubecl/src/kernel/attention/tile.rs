@@ -10,7 +10,7 @@ use crate::{
     ops::{expand, numeric::full_device_dtype, swap_dims},
     tensor::CubeTensor,
 };
-use burn_backend::ops::{AttentionCache, AttentionModuleOptions, CausalAlignment};
+use burn_backend::ops::{AppendedKeys, AttentionCache, AttentionModuleOptions, CausalAlignment};
 use burn_backend::{DType, Shape, cubecl::dtype_to_storage_type};
 use cubecl::client::Client;
 use cubecl::features::TypeUsage;
@@ -20,6 +20,7 @@ use cubecl::tile::launch::Decline;
 use cubek::attention::{
     AttentionScoring, AttentionTensors, AttentionVisibility, QueryPlacement, ScoreScale,
 };
+use cubek::std::Hardware;
 use cubek::std::tensor::PlainTensor;
 
 const ROUTINE_QUERIES_AXIS: usize = 1;
@@ -145,13 +146,15 @@ fn visibility(options: &AttentionModuleOptions) -> AttentionVisibility {
 /// `value` with `options`: operands they [take](TileAttentionPreparer::routines_take), no additive
 /// bias and no softcap. A mask, a custom scale, a causal mask anchored at either corner and a
 /// sliding window they read, except a top-left causal edge combined with a window over different
-/// query and key lengths, and a mask over a key/value cache (`masked_cache`).
+/// query and key lengths, and a mask over a key/value cache (`masked_cache`). Keys appended past a
+/// cache (`appended`) they read where [`appended_serves`] says.
 pub fn forward_serves(
     query: &CubeTensor,
     key: &CubeTensor,
     value: &CubeTensor,
     has_bias: bool,
     masked_cache: bool,
+    appended: Option<&AppendedKeys<CubeBackend>>,
     options: &AttentionModuleOptions,
 ) -> bool {
     TileAttentionPreparer::routines_take(query, key, value)
@@ -163,6 +166,23 @@ pub fn forward_serves(
             query.meta.shape()[2],
             key.meta.shape()[2],
         )
+        && appended.is_none_or(|appended| appended_serves(appended, key, value, options))
+}
+
+/// Whether the split-keys merge attends `appended`, keys appended past the cache `key` and
+/// `value`: stored as the cache is, under no window, on a device that commits to a plane width,
+/// which the merge's planes run at. A causal edge over a cache is always bottom-right, as the
+/// merge needs, since the tensor API refuses any other alignment there.
+fn appended_serves(
+    appended: &AppendedKeys<CubeBackend>,
+    key: &CubeTensor,
+    value: &CubeTensor,
+    options: &AttentionModuleOptions,
+) -> bool {
+    appended.key.dtype == key.dtype
+        && appended.value.dtype == value.dtype
+        && options.sliding_window.is_none()
+        && Hardware::from_client(&key.client).plane_dim().is_ok()
 }
 
 /// Executes attention through the autotune over cubek's tile-DSL routines, over a key/value
@@ -226,6 +246,7 @@ fn cached_tensors(
         "the tile-DSL attention takes no mask over a cache"
     );
     let lengths = cast(cache.lengths, DType::U32).plain();
+    let appended = cache.appended;
     let tensors = match cache.pages {
         Some(pages) => AttentionTensors::paged(
             client,
@@ -240,6 +261,15 @@ fn cached_tensors(
         None => AttentionTensors::new(client, query, key, value, lengths, scoring, out_view),
     }
     .unwrap_or_else(|why| panic!("no tile-DSL attention routine serves this cache: {why:?}"));
+    // The appended keys are read in place, at the attention's element.
+    let tensors = match appended {
+        Some(AppendedKeys { key, value }) => tensors
+            .with_appended(key.plain(), value.plain())
+            .unwrap_or_else(|why| {
+                panic!("no tile-DSL attention routine serves these appended keys: {why:?}")
+            }),
+        None => tensors,
+    };
     (tensors, cache.depth)
 }
 

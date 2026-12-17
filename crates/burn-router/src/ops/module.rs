@@ -1,10 +1,10 @@
 use alloc::boxed::Box;
 
 use burn_backend::ops::{
-    AttentionBackward, AttentionCache, AttentionModuleOptions, ConvOptions, ConvTransposeOptions,
-    DeformConv2dBackward, DeformConvOptions, InterpolateOptions, MaxPool1dBackward,
-    MaxPool1dWithIndices, MaxPool2dBackward, MaxPool2dWithIndices, MaxPool3dBackward,
-    MaxPool3dWithIndices, ModuleOps,
+    AppendedKeys, AttentionBackward, AttentionCache, AttentionModuleOptions, ConvOptions,
+    ConvTransposeOptions, DeformConv2dBackward, DeformConvOptions, InterpolateOptions,
+    MaxPool1dBackward, MaxPool1dWithIndices, MaxPool2dBackward, MaxPool2dWithIndices,
+    MaxPool3dBackward, MaxPool3dWithIndices, ModuleOps,
 };
 use burn_backend::tensor::{BoolTensor, FloatTensor, IntTensor};
 use burn_ir::*;
@@ -1357,17 +1357,23 @@ impl<R: RouterChannel> ModuleOps<Self> for BackendRouter<R> {
         options: AttentionModuleOptions,
     ) -> FloatTensor<Self> {
         let client = query.client.clone();
-        let (lengths, pages, depth) = match cache {
+        let (lengths, pages, depth, appended) = match cache {
             Some(AttentionCache {
                 lengths,
                 pages,
                 depth,
+                appended,
             }) => (
                 Some(lengths.into_ir()),
                 pages.map(|p| p.into_ir()),
                 Some(depth),
+                appended,
             ),
-            None => (None, None, None),
+            None => (None, None, None, None),
+        };
+        let (appended_key, appended_value) = match appended {
+            Some(AppendedKeys { key, value }) => (Some(key.into_ir()), Some(value.into_ir())),
+            None => (None, None),
         };
         let desc = AttentionOpIr::create(
             query.into_ir(),
@@ -1378,6 +1384,8 @@ impl<R: RouterChannel> ModuleOps<Self> for BackendRouter<R> {
             lengths,
             pages,
             depth,
+            appended_key,
+            appended_value,
             options.into(),
             || client.create_empty_handle(),
         );

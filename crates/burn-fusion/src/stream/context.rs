@@ -670,6 +670,11 @@ impl RelativeOps for ModuleOperationIr {
                     lengths: desc.lengths.as_ref().map(|l| l.to_relative(converter)),
                     pages: desc.pages.as_ref().map(|p| p.to_relative(converter)),
                     depth: desc.depth,
+                    appended_key: desc.appended_key.as_ref().map(|k| k.to_relative(converter)),
+                    appended_value: desc
+                        .appended_value
+                        .as_ref()
+                        .map(|v| v.to_relative(converter)),
                     options: desc.options.clone(),
                     out: desc.out.to_relative(converter),
                 }))

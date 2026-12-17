@@ -83,6 +83,16 @@ impl CacheCall {
         mask: Option<TestTensorBool<4>>,
         options: AttentionModuleOptions,
     ) -> TestTensor<4> {
+        self.expected_with(mask, None, options)
+    }
+
+    /// [`Self::expected_masked`] with `bias` too, over the whole capacity, cut alike.
+    fn expected_with(
+        &self,
+        mask: Option<TestTensorBool<4>>,
+        bias: Option<TestTensor<4>>,
+        options: AttentionModuleOptions,
+    ) -> TestTensor<4> {
         let sequences = self
             .lengths
             .iter()
@@ -94,7 +104,8 @@ impl CacheCall {
                     self.value.clone().slice(s![b..b + 1, .., 0..len]),
                     mask.clone()
                         .map(|mask| mask.slice(s![b..b + 1, .., .., 0..len])),
-                    None,
+                    bias.clone()
+                        .map(|bias| bias.slice(s![b..b + 1, .., .., 0..len])),
                     options,
                 )
             })
@@ -181,7 +192,7 @@ fn test_attention_cache_paged_matches_contiguous() {
 }
 
 #[test]
-#[should_panic(expected = "last attended positions")]
+#[should_panic(expected = "the last positions it attends")]
 fn test_attention_cache_refuses_top_left() {
     let call = CacheCall::random(1, 1, 2, 8, &[4]);
     call.attend(AttentionModuleOptions {
@@ -208,5 +219,213 @@ fn test_attention_cache_with_mask() {
     CacheCall::assert_matches(
         call.attend_masked(Some(mask.clone()), options),
         call.expected_masked(Some(mask), options),
+    );
+}
+
+/// `call`'s cache with each sequence's own keys and values, the last `appended` of its length,
+/// passed apart from it: the cache holds noise at their positions, which no attention may read.
+fn attend_appended(
+    call: &CacheCall,
+    appended: usize,
+    options: AttentionModuleOptions,
+) -> TestTensor<4> {
+    attend_appended_with(call, appended, None, None, None, options)
+}
+
+/// [`attend_appended`] with a `mask` and a `bias` over the cache's capacity, and the cache in
+/// pages of `page_size` positions when one is given.
+fn attend_appended_with(
+    call: &CacheCall,
+    appended: usize,
+    mask: Option<TestTensorBool<4>>,
+    bias: Option<TestTensor<4>>,
+    page_size: Option<usize>,
+    options: AttentionModuleOptions,
+) -> TestTensor<4> {
+    let [batch, kv_heads, capacity, dim] = call.key.dims();
+    let own = |cache: &TestTensor<4>| {
+        let rows = call
+            .lengths
+            .iter()
+            .enumerate()
+            .map(|(b, &len)| cache.clone().slice(s![b..b + 1, .., len - appended..len]))
+            .collect();
+        TestTensor::cat(rows, 0)
+    };
+    let (key, value) = (own(&call.key), own(&call.value));
+    let cached: Vec<i32> = call
+        .lengths
+        .iter()
+        .map(|&len| (len - appended) as i32)
+        .collect();
+    let cached =
+        TestTensorInt::<1>::from_data(TensorData::new(cached, [batch]), &Default::default());
+    // The cache past each sequence's cached positions holds what no attention may read.
+    let unread = |cache: &TestTensor<4>| {
+        let positions = TestTensorInt::<1>::arange(0..capacity as i64, &Default::default())
+            .reshape([1, 1, capacity, 1])
+            .expand([batch, kv_heads, capacity, dim]);
+        let past = positions.greater_equal(
+            cached
+                .clone()
+                .reshape([batch, 1, 1, 1])
+                .expand([batch, kv_heads, capacity, dim]),
+        );
+        cache.clone().mask_fill(past, 1e3)
+    };
+    let held = CacheCall {
+        query: call.query.clone(),
+        key: unread(&call.key),
+        value: unread(&call.value),
+        lengths: call.lengths.clone(),
+    };
+    let depth = held.depth() - appended;
+    let (cache_key, cache_value, cache) = match page_size {
+        Some(page_size) => {
+            let (key, value, pages) = held.paged(page_size);
+            (key, value, AttentionCache::paged(cached, pages, depth))
+        }
+        None => (held.key, held.value, AttentionCache::new(cached, depth)),
+    };
+    attention(
+        call.query.clone(),
+        cache_key,
+        cache_value,
+        mask,
+        bias,
+        Some(cache.with_appended(key, value)),
+        options,
+    )
+}
+
+#[test]
+fn test_attention_cache_decode_with_appended_keys() {
+    // One query per sequence of four heads to a key head, its own key and value appended past
+    // the cache: it sees every cached position and its own, as if the cache held it.
+    let call = CacheCall::random(8, 2, 1, 64, &[1, 30, 64]);
+    let options = AttentionModuleOptions {
+        is_causal: true,
+        ..Default::default()
+    };
+
+    CacheCall::assert_matches(attend_appended(&call, 1, options), call.expected(options));
+}
+
+#[test]
+fn test_attention_cache_prompt_chunk_with_appended_keys() {
+    // A causal chunk of three queries, their keys and values appended: each sees the cache and
+    // the appended keys up to its own position.
+    let call = CacheCall::random(4, 2, 3, 32, &[9, 23]);
+    let options = AttentionModuleOptions {
+        is_causal: true,
+        ..Default::default()
+    };
+
+    CacheCall::assert_matches(attend_appended(&call, 3, options), call.expected(options));
+}
+
+#[test]
+fn test_attention_cache_decode_with_appended_keys_not_causal() {
+    // Without the causal flag the queries see every appended key.
+    let call = CacheCall::random(4, 4, 2, 16, &[5, 12]);
+    let options = AttentionModuleOptions::default();
+
+    CacheCall::assert_matches(attend_appended(&call, 2, options), call.expected(options));
+}
+
+#[test]
+fn test_attention_cache_with_appended_keys_and_mask() {
+    // A mask over the capacity hides cached keys 1 and 4, and every position from 9 on, past
+    // what either sequence caches: it neither hides an appended key nor shows a hidden one.
+    let call = CacheCall::random(4, 2, 2, 16, &[11, 9]);
+    let options = AttentionModuleOptions {
+        is_causal: true,
+        ..Default::default()
+    };
+    let mask = |past: usize| {
+        let hidden: Vec<bool> = (0..16)
+            .map(|key| (key < 7 && key % 3 == 1) || key >= past)
+            .collect();
+        TestTensorBool::<4>::from_data(TensorData::new(hidden, [1, 1, 1, 16]), &Default::default())
+            .expand([2, 4, 2, 16])
+    };
+
+    CacheCall::assert_matches(
+        attend_appended_with(&call, 2, Some(mask(9)), None, None, options),
+        call.expected_masked(Some(mask(16)), options),
+    );
+}
+
+#[test]
+fn test_attention_cache_with_appended_keys_and_bias() {
+    // A bias over the capacity: the cached keys take it, the appended keys none, whatever it
+    // holds at the positions past each sequence's cached ones.
+    let call = CacheCall::random(4, 2, 2, 16, &[11, 9]);
+    let options = AttentionModuleOptions {
+        is_causal: true,
+        ..Default::default()
+    };
+    let bias = TestTensor::<4>::random(
+        [2, 4, 2, 16],
+        Distribution::Uniform(-2., 2.),
+        &Default::default(),
+    );
+    let cached =
+        TestTensorInt::<1>::from_data(TensorData::new(vec![9, 7], [2]), &Default::default());
+    let past = TestTensorInt::<1>::arange(0..16, &Default::default())
+        .reshape([1, 1, 1, 16])
+        .expand([2, 4, 2, 16])
+        .greater_equal(cached.reshape([2, 1, 1, 1]).expand([2, 4, 2, 16]));
+    let cached_bias = bias.clone().mask_fill(past, 0.);
+
+    CacheCall::assert_matches(
+        attend_appended_with(&call, 2, None, Some(bias), None, options),
+        call.expected_with(None, Some(cached_bias), options),
+    );
+}
+
+#[test]
+fn test_attention_cache_with_appended_keys_in_a_window() {
+    // A window of 4 ending at each query's own position reaches back into the cache.
+    let call = CacheCall::random(4, 2, 3, 32, &[9, 23]);
+    let options = AttentionModuleOptions {
+        is_causal: true,
+        sliding_window: Some(4),
+        ..Default::default()
+    };
+
+    CacheCall::assert_matches(attend_appended(&call, 3, options), call.expected(options));
+}
+
+#[test]
+fn test_attention_cache_paged_with_appended_keys() {
+    let call = CacheCall::random(4, 2, 1, 32, &[9, 23]);
+    let options = AttentionModuleOptions {
+        is_causal: true,
+        ..Default::default()
+    };
+
+    CacheCall::assert_matches(
+        attend_appended_with(&call, 1, None, None, Some(8), options),
+        call.expected(options),
+    );
+}
+
+#[test]
+#[should_panic(expected = "appended keys and values hold one position per query")]
+fn test_attention_cache_refuses_appended_keys_of_another_length() {
+    // Two queries, but one appended position.
+    let call = CacheCall::random(1, 1, 2, 8, &[4]);
+    let own = |cache: &TestTensor<4>| cache.clone().slice(s![.., .., 3..4]);
+    attention(
+        call.query.clone(),
+        call.key.clone(),
+        call.value.clone(),
+        None,
+        None,
+        Some(
+            AttentionCache::new(call.lengths(), 3).with_appended(own(&call.key), own(&call.value)),
+        ),
+        AttentionModuleOptions::default(),
     );
 }

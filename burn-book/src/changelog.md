@@ -1229,6 +1229,16 @@ backends do). Autodiff composes it from tensor operations.
 `lengths` and `pages`, so remote clients and servers must be upgraded together (protocol
 version 14).
 
+- `AttentionCache::with_appended(key, value)` attends the call's own keys and values after each
+  sequence's cached positions, as FlashAttention's `flash_attn_with_kvcache(k=, v=)` does, so a
+  decode step recorded as a graph can attend its own key before it writes it into the cache. Query
+  `q` sits at position `lengths[b] + q`. On CubeCL backends cubek's split-keys routines serve it.
+  Other backends, and a window, a mask or a bias, compose it from tensor operations. Code that
+  builds an `AttentionCache` literal adds `appended: None`. `AttentionOpIr` gains `appended_key`
+  and `appended_value`, so remote clients and servers must be upgraded together.
+  ([#NNNN](https://github.com/tracel-ai/burn/pull/NNNN))
+  [@jorge-menjivar](https://github.com/jorge-menjivar)
+
 #### Batch normalization without `std`
 
 - Training a `BatchNorm` no longer panics on no_std targets ("Current thread id is not
