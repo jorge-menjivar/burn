@@ -261,4 +261,4 @@ cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee470
 cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
 
 [patch."https://github.com/tracel-ai/cubek"]
-cubek = { git = "https://github.com/jorge-menjivar/cubek", rev = "078e4fe9cf93a56a4c96745c0faac81cf0609e22" }
+cubek = { git = "https://github.com/jorge-menjivar/cubek", rev = "47f523dcd6754185102bead5d45c1b652e69fdf0" }
