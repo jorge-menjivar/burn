@@ -5,6 +5,7 @@ use alloc::vec;
 use burn::config::Config;
 use burn::module::{Content, DisplaySettings, Module, ModuleDisplay};
 use burn::tensor::Int;
+use burn::tensor::module::{RotaryPairing, rotary_encoding};
 use burn::tensor::{Device, Tensor, assert_shape};
 use core::ops::Range;
 
@@ -133,13 +134,13 @@ impl ModuleDisplay for RotaryEncoding {
 
 #[allow(clippy::single_range_in_vec_init)]
 impl RotaryEncoding {
-    /// The floor for a rotation alone: read the input and the frequencies of its positions once,
-    /// write the output once. The rotation is a pass over the same bytes, so no arithmetic is
-    /// declared. None below rank 2, which the rotation rejects.
+    /// The floor for a rotation alone: read the input and the cosines and sines of its positions
+    /// once, half a row of each a position, write the output once. The rotation is a pass over the
+    /// same bytes, so no arithmetic is declared. None below rank 2, which the rotation rejects.
     fn bounds<const D: usize>(&self, x: &Tensor<D>) -> Option<Bounds> {
-        let [_, d_model, components] = self.freq_complex.dims();
+        let [_, d_model, _] = self.freq_complex.dims();
         let positions = x.dims()[D.checked_sub(2)?];
-        let frequencies = positions * d_model * components * self.freq_complex.dtype().size();
+        let frequencies = positions * d_model * self.freq_complex.dtype().size();
         Some(Bounds {
             read: instrument::tensor_bytes(x) + frequencies as u64,
             write: instrument::tensor_bytes(x),
@@ -188,26 +189,33 @@ impl RotaryEncoding {
         // Extract the sequence length and embedding dimension, other dimensions are kept generic
         // to allow both 3D and 4D tensors i.e. batch_size or (batch_size, num_heads)
         let seq_len = x.dims()[D - 2];
-        let dummy_dim_size = input_shape.num_elements() / (seq_len * d_model);
+        let heads = input_shape.num_elements() / (seq_len * d_model);
 
-        // Create a dummy tensor with signed ones based on the 2D rotation matrix
-        // [[cos, -sin], [sin, cos]]
-        let sign_tensor =
-            Tensor::<2>::from_floats([[1.0, 0.0, 0.0, 1.0], [0.0, -1.0, 1.0, 0.0]], &device);
-
-        // Rotate input using the frequency tensor. Slice the frequencies till input sequence length
-        let out: Tensor<4> = x
-            .reshape([dummy_dim_size, seq_len, d_model / 2, 2])
-            .matmul(sign_tensor.unsqueeze())
-            .reshape([dummy_dim_size, seq_len, d_model, 2])
-            * self
-                .freq_complex
+        // The cosines and sines of the positions, `[seq_len, d_model / 2]`: the table holds each
+        // frequency twice, once for either channel of its pair.
+        let frequencies = self
+            .freq_complex
+            .clone()
+            .slice([start..start + seq_len])
+            .reshape([seq_len, d_model / 2, 2, 2]);
+        let component = |component: usize| {
+            frequencies
                 .clone()
-                .slice([start..start + seq_len])
-                .unsqueeze();
+                .slice([0..seq_len, 0..d_model / 2, 0..1, component..component + 1])
+                .reshape([seq_len, d_model / 2])
+        };
+        let positions = Tensor::<1, Int>::arange(0..seq_len as i64, &device).unsqueeze::<2>();
 
-        // Sum the real and imaginary components to get output tensor and reshape to original shape
-        out.sum_dim(-1).reshape(input_shape)
+        // Every leading dim a head of one sequence, which shares its positions: neighbouring
+        // channels turned together, as the frequencies pair them.
+        rotary_encoding(
+            x.reshape([1, heads, seq_len, d_model]),
+            component(0),
+            component(1),
+            positions,
+            RotaryPairing::Interleaved,
+        )
+        .reshape(input_shape)
     }
 
     /// Shifts the pre-computed rotary frequency to cover a new range of positions.
@@ -316,7 +324,7 @@ mod tests {
         assert_eq!(
             recorded.declared("rotary encoding"),
             Some(Bounds {
-                read: (2 * 3 * 4 + 3 * 4 * 2) * 4,
+                read: (2 * 3 * 4 + 3 * 4) * 4,
                 write: 2 * 3 * 4 * 4,
                 flops: 0,
                 fp4_flops: 0,

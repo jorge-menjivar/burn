@@ -4,6 +4,7 @@ use burn_std::{MatmulTransformAction, MatmulTransformAnalysis, MatmulTransformPo
 
 pub use crate::ops::{
     CoordinateTransformMode, Interpolate3dOptions, InterpolateMode, InterpolateOptions,
+    RotaryPairing,
 };
 use crate::{
     Bool, DType, Int, Shape, Tensor, check,
@@ -149,6 +150,47 @@ pub fn embedding(weights: Tensor<2>, indices: Tensor<2, Int>) -> Tensor<3> {
     Tensor::new(BridgeTensor::float(Dispatch::embedding(
         weights.primitive.into_float(),
         indices.primitive.into(),
+    )))
+}
+
+/// Applies a rotary position embedding (RoPE) to the heads of a query or key tensor.
+///
+/// Every row `x = input[b, h, l]` is turned at the angles of position `p = positions[b, l]`: its
+/// first `r = 2 · cos.dims()[1]` channels are taken in pairs `(x₁, x₂)`, as `pairing` says, and
+/// pair `i` becomes `(x₁ · cos[p, i] − x₂ · sin[p, i], x₂ · cos[p, i] + x₁ · sin[p, i])`. The
+/// channels past `r` are copied. The pairs are turned in `f32` (in `f64` for an `f64` input) and
+/// rounded once to the input's dtype.
+///
+/// The tables hold the cosines and sines of the angles, so any frequency scaling is a table of
+/// its own; the positions live on the device, so a recorded graph replays at every position.
+///
+/// # Shapes
+///
+/// - input: `[batch_size, num_heads, seq_len, head_dim]`
+/// - cos, sin: `[max_positions, rotary_dim / 2]`, `rotary_dim <= head_dim`
+/// - positions: `[batch_size, seq_len]`, or `[1, seq_len]` shared by the batch, each below
+///   `max_positions`
+/// - output: `[batch_size, num_heads, seq_len, head_dim]`
+pub fn rotary_encoding(
+    input: Tensor<4>,
+    cos: Tensor<2>,
+    sin: Tensor<2>,
+    positions: Tensor<2, Int>,
+    pairing: RotaryPairing,
+) -> Tensor<4> {
+    check!(TensorCheck::rotary_encoding(
+        "rotary_encoding",
+        &input,
+        &cos,
+        &sin,
+        &positions
+    ));
+    Tensor::new(BridgeTensor::float(Dispatch::rotary_encoding(
+        input.primitive.into_float(),
+        cos.primitive.into_float(),
+        sin.primitive.into_float(),
+        positions.primitive.into(),
+        pairing,
     )))
 }
 

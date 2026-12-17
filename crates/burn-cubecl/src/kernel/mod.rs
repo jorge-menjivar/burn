@@ -53,6 +53,8 @@ pub mod quantization;
 pub mod reduce;
 /// RMS-norm kernels
 pub mod rms_norm;
+/// Rotary position embedding kernels
+pub mod rope;
 /// SwiGLU kernels
 pub mod swiglu;
 

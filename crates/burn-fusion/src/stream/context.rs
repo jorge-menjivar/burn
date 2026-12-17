@@ -251,6 +251,16 @@ impl RelativeOps for ModuleOperationIr {
                     out: desc.out.to_relative(converter),
                 })
             }
+            ModuleOperationIr::RotaryEncoding(desc) => {
+                ModuleOperationIr::RotaryEncoding(RotaryEncodingOpIr {
+                    input: desc.input.to_relative(converter),
+                    cos: desc.cos.to_relative(converter),
+                    sin: desc.sin.to_relative(converter),
+                    positions: desc.positions.to_relative(converter),
+                    pairing: desc.pairing,
+                    out: desc.out.to_relative(converter),
+                })
+            }
             ModuleOperationIr::Linear(desc) => ModuleOperationIr::Linear(LinearOpIr {
                 x: desc.x.to_relative(converter),
                 weight: desc.weight.to_relative(converter),

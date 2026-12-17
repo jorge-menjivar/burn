@@ -18,6 +18,16 @@ use burn_backend::{
 use burn_std::{DType, FloatDType, IntDType};
 
 impl ModuleOps<Self> for CubeBackend {
+    fn rotary_encoding(
+        tensor: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        positions: IntTensor<Self>,
+        pairing: burn_backend::ops::RotaryPairing,
+    ) -> FloatTensor<Self> {
+        kernel::rope::rotary_encoding(tensor, cos, sin, positions, pairing)
+    }
+
     fn conv1d(
         x: FloatTensor<Self>,
         weight: FloatTensor<Self>,

@@ -92,6 +92,7 @@ cubek = { workspace = true, features = [
     "random",
     "quantization",
     "rms-norm",
+    "rope",
     "stdlib",
     "swiglu",
 ] }

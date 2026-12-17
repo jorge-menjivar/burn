@@ -163,6 +163,28 @@ impl<R: RouterChannel> ModuleOps<Self> for BackendRouter<R> {
             .output()
     }
 
+    fn rotary_encoding(
+        tensor: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        positions: IntTensor<Self>,
+        pairing: burn_backend::ops::RotaryPairing,
+    ) -> FloatTensor<Self> {
+        let client = tensor.client.clone();
+        let desc = RotaryEncodingOpIr::create(
+            tensor.into_ir(),
+            cos.into_ir(),
+            sin.into_ir(),
+            positions.into_ir(),
+            pairing,
+            || client.create_empty_handle(),
+        );
+
+        client
+            .register(OperationIr::Module(ModuleOperationIr::RotaryEncoding(desc)))
+            .output()
+    }
+
     fn embedding_backward(
         weights: FloatTensor<Self>,
         output_grad: FloatTensor<Self>,

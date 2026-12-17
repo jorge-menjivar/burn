@@ -1087,6 +1087,18 @@ impl_ir_create!(
 );
 
 impl_ir_create!(
+    RotaryEncodingOpIr {
+        input: TensorIr,
+        cos: TensorIr,
+        sin: TensorIr,
+        positions: TensorIr,
+        pairing: burn_backend::ops::RotaryPairing,
+    },
+    shape = input.shape.clone(),
+    dtype = output_dtype([&input.dtype, &cos.dtype, &sin.dtype]).unwrap()
+);
+
+impl_ir_create!(
     BatchNormOpIr {
         x: TensorIr,
         gamma: TensorIr,

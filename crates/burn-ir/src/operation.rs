@@ -1,3 +1,4 @@
+use burn_backend::ops::RotaryPairing;
 use burn_backend::ops::{AttentionModuleOptions, CausalAlignment};
 use burn_backend::tensor::IndexingUpdateOp;
 use core::hash::Hash;
@@ -232,6 +233,8 @@ pub enum ModuleOperationIr {
     Embedding(EmbeddingOpIr),
     /// Operation corresponding to [embedding_backward](burn_backend::ops::ModuleOps::embedding_backward).
     EmbeddingBackward(EmbeddingBackwardOpIr),
+    /// Operation corresponding to [rotary_encoding](burn_backend::ops::ModuleOps::rotary_encoding).
+    RotaryEncoding(RotaryEncodingOpIr),
     /// Operation corresponding to [linear](burn_backend::ops::ModuleOps::linear).
     Linear(LinearOpIr),
     /// Operation corresponding to [linear_x_backward](burn_backend::ops::ModuleOps::linear_x_backward).
@@ -1307,6 +1310,23 @@ pub struct EmbeddingBackwardOpIr {
     pub weights: TensorIr,
     pub out_grad: TensorIr,
     pub indices: TensorIr,
+    pub out: TensorIr,
+}
+
+/// Operation IR for a rotary position embedding.
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub struct RotaryEncodingOpIr {
+    /// Input tensor, `[batch_size, num_heads, seq_len, head_dim]`.
+    pub input: TensorIr,
+    /// Cosines, `[max_positions, rotary_dim / 2]`.
+    pub cos: TensorIr,
+    /// Sines, `[max_positions, rotary_dim / 2]`.
+    pub sin: TensorIr,
+    /// Positions, `[batch_size or 1, seq_len]`.
+    pub positions: TensorIr,
+    /// Which channels are turned together.
+    pub pairing: RotaryPairing,
+    /// Output tensor.
     pub out: TensorIr,
 }
 
@@ -4090,6 +4110,9 @@ impl ModuleOperationIr {
             ModuleOperationIr::EmbeddingBackward(repr) => {
                 Box::new([&repr.weights, &repr.out_grad, &repr.indices].into_iter())
             }
+            ModuleOperationIr::RotaryEncoding(repr) => {
+                Box::new([&repr.input, &repr.cos, &repr.sin, &repr.positions].into_iter())
+            }
             ModuleOperationIr::Linear(repr) => {
                 if let Some(bias) = &repr.bias {
                     Box::new([&repr.x, &repr.weight, bias].into_iter())
@@ -4326,6 +4349,7 @@ impl ModuleOperationIr {
             ModuleOperationIr::BatchNorm(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::Embedding(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::EmbeddingBackward(repr) => Box::new([&repr.out].into_iter()),
+            ModuleOperationIr::RotaryEncoding(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::Linear(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::LinearXBackward(repr) => Box::new([&repr.out].into_iter()),
             ModuleOperationIr::LinearWeightBackward(repr) => Box::new([&repr.out].into_iter()),
@@ -4468,6 +4492,12 @@ impl ModuleOperationIr {
                 repr.weights.mark_read_only(nodes, &mut output);
                 repr.out_grad.mark_read_only(nodes, &mut output);
                 repr.indices.mark_read_only(nodes, &mut output);
+            }
+            ModuleOperationIr::RotaryEncoding(repr) => {
+                repr.input.mark_read_only(nodes, &mut output);
+                repr.cos.mark_read_only(nodes, &mut output);
+                repr.sin.mark_read_only(nodes, &mut output);
+                repr.positions.mark_read_only(nodes, &mut output);
             }
             ModuleOperationIr::Linear(repr) => {
                 repr.x.mark_read_only(nodes, &mut output);
@@ -4810,6 +4840,13 @@ impl ModuleOperationIr {
                 v.visit_tensor_mut(&mut repr.weights);
                 v.visit_tensor_mut(&mut repr.out_grad);
                 v.visit_tensor_mut(&mut repr.indices);
+                v.visit_tensor_mut(&mut repr.out);
+            }
+            ModuleOperationIr::RotaryEncoding(repr) => {
+                v.visit_tensor_mut(&mut repr.input);
+                v.visit_tensor_mut(&mut repr.cos);
+                v.visit_tensor_mut(&mut repr.sin);
+                v.visit_tensor_mut(&mut repr.positions);
                 v.visit_tensor_mut(&mut repr.out);
             }
             ModuleOperationIr::Linear(repr) => {

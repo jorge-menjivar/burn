@@ -1833,6 +1833,58 @@ impl TensorCheck {
         check
     }
 
+    /// Checks if the tables and positions of a rotary position embedding fit its input.
+    pub(crate) fn rotary_encoding<K: BasicOps>(
+        ops: &str,
+        input: &Tensor<4, K>,
+        cos: &Tensor<2, K>,
+        sin: &Tensor<2, K>,
+        positions: &Tensor<2, Int>,
+    ) -> Self {
+        let mut check = TensorCheck::Ok;
+        for table in [cos, sin] {
+            check = check.binary_ops_device(ops, &input.device(), &table.device());
+            check = check.binary_ops_float_dtype(ops, input, table);
+        }
+        check = check.binary_ops_device(ops, &input.device(), &positions.device());
+
+        let [batch, _, seq, head_dim] = input.dims();
+        let [rows, half] = cos.dims();
+        if sin.dims() != [rows, half] {
+            check = check.register(
+                ops,
+                TensorError::new(format!(
+                    "The sines ({:?}) must have the shape of the cosines ({:?}).",
+                    sin.dims(),
+                    [rows, half]
+                )),
+            );
+        }
+        if half == 0 || 2 * half > head_dim {
+            check = check.register(
+                ops,
+                TensorError::new(format!(
+                    "The tables rotate {} channels, which must be at least 2 and at most the head \
+                     dimension ({head_dim}).",
+                    2 * half
+                )),
+            );
+        }
+        let [entries, length] = positions.dims();
+        if length != seq || (entries != 1 && entries != batch) {
+            check = check.register(
+                ops,
+                TensorError::new(format!(
+                    "The positions ({:?}) must be [batch_size, seq_len] or [1, seq_len] against \
+                     an input of batch size {batch} and sequence length {seq}.",
+                    [entries, length]
+                )),
+            );
+        }
+
+        check
+    }
+
     /// Checks if inputs are compatible for attention.
     pub(crate) fn attention<K: BasicOps>(
         ops: &str,
@@ -2275,6 +2327,114 @@ mod tests {
             &lengths,
             Some(&appended),
             &AttentionModuleOptions::default(),
+        ));
+    }
+
+    /// A rotary encoding's operands: `[2, 2, 3, 8]` input, `[16, half]` tables, `[entries, 3]`
+    /// positions.
+    fn rotary_operands(
+        sin_half: usize,
+        half: usize,
+        entries: usize,
+    ) -> (Tensor<4>, Tensor<2>, Tensor<2>, Tensor<2, Int>) {
+        let device = Default::default();
+        (
+            Tensor::<4>::ones([2, 2, 3, 8], &device),
+            Tensor::<2>::ones([16, half], &device),
+            Tensor::<2>::zeros([16, sin_half], &device),
+            Tensor::<2, Int>::zeros([entries, 3], &device),
+        )
+    }
+
+    #[test]
+    fn rotary_encoding_partial_and_shared_positions_pass() {
+        let (input, cos, sin, positions) = rotary_operands(2, 2, 1);
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "must have the shape of the cosines")]
+    fn rotary_encoding_table_shape_mismatch_panics() {
+        let (input, cos, sin, positions) = rotary_operands(3, 2, 2);
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "must be at least 2 and at most the head dimension (8)")]
+    fn rotary_encoding_empty_tables_panic() {
+        let (input, cos, sin, positions) = rotary_operands(0, 0, 2);
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "The tables rotate 10 channels")]
+    fn rotary_encoding_tables_wider_than_the_head_panic() {
+        let (input, cos, sin, positions) = rotary_operands(5, 5, 2);
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "must be [batch_size, seq_len] or [1, seq_len]")]
+    fn rotary_encoding_positions_of_another_batch_panic() {
+        let (input, cos, sin, positions) = rotary_operands(2, 2, 3);
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "must be [batch_size, seq_len] or [1, seq_len]")]
+    fn rotary_encoding_positions_of_another_length_panic() {
+        let (input, cos, sin, _) = rotary_operands(2, 2, 2);
+        let positions = Tensor::<2, Int>::zeros([2, 4], &Default::default());
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "do not have the same dtype")]
+    fn rotary_encoding_table_dtype_mismatch_panics() {
+        let (input, cos, sin, positions) = rotary_operands(2, 2, 2);
+        let sin = sin.cast(DType::F16);
+        check!(TensorCheck::rotary_encoding(
+            "rotary_encoding",
+            &input,
+            &cos,
+            &sin,
+            &positions
         ));
     }
 

@@ -736,6 +736,22 @@ impl CausalAlignment {
     }
 }
 
+/// Which channels of a head a rotary position embedding turns together, as a pair rotated by
+/// one angle.
+///
+/// For `r` rotated channels, pair `i` (of `r / 2`) is turned by the `i`-th angle of the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+pub enum RotaryPairing {
+    /// Channel `i` with channel `i + r / 2`: the two halves of the rotated channels. This is the
+    /// GPT-NeoX layout, used by Llama, Qwen, Mistral and most models in the Hugging Face format
+    /// (`rotate_half`), vLLM's `is_neox_style` and ggml's `NEOX` mode.
+    Halves,
+    /// Channel `2i` with channel `2i + 1`: neighbouring channels. This is the layout of the
+    /// original RoFormer and GPT-J, Meta's Llama reference code, ONNX's `interleaved` and MLX's
+    /// `traditional`.
+    Interleaved,
+}
+
 /// Computation to be used to update the existing values in indexed assignment operations (scatter/select).
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IndexingUpdateOp {

@@ -29,4 +29,5 @@ mod maxpool2d;
 mod maxpool3d;
 mod nearest_interpolate;
 mod rms_norm;
+mod rotary_encoding;
 mod unfold4d;

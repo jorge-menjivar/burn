@@ -1626,6 +1626,15 @@ impl<B: IrBackend> TensorInterpreter<B> {
                     let output = B::embedding_backward(weights, output_grad, indices);
                     handles.register_float_tensor::<B>(&desc.out.id, output);
                 }
+                ModuleOperationIr::RotaryEncoding(desc) => {
+                    let input = handles.get_float_tensor::<B>(&desc.input);
+                    let cos = handles.get_float_tensor::<B>(&desc.cos);
+                    let sin = handles.get_float_tensor::<B>(&desc.sin);
+                    let positions = handles.get_int_tensor::<B>(&desc.positions);
+
+                    let output = B::rotary_encoding(input, cos, sin, positions, desc.pairing);
+                    handles.register_float_tensor::<B>(&desc.out.id, output);
+                }
                 ModuleOperationIr::Linear(desc) => {
                     let x = handles.get_float_tensor::<B>(&desc.x);
                     let weight = handles.get_float_tensor::<B>(&desc.weight);

@@ -8,7 +8,7 @@ pub use burn_std::ops::{
     AttentionModuleOptions, AvgPoolOptions, CausalAlignment, ConvOptions, ConvTransposeOptions,
     CoordinateTransformMode, DeformConvOptions, GridSampleMode, GridSampleOptions,
     GridSamplePaddingMode, InterpolateMode, InterpolateOptions, MaxPoolOptions, PadMode,
-    PaddedConvOptions, UnfoldOptions,
+    PaddedConvOptions, RotaryPairing, UnfoldOptions,
 };
 use burn_std::{IndexingUpdateOp, IntDType, Shape};
 
@@ -342,6 +342,44 @@ pub trait ModuleOps<B: Backend> {
         let grad = B::float_zeros(Shape::new([n_embeddings, d_model]), &device, dtype.into());
 
         B::float_select_assign(grad, 0, indices, output_grad, IndexingUpdateOp::Add)
+    }
+
+    /// Applies a rotary position embedding (RoPE) to the heads of a query or key tensor.
+    ///
+    /// Every row `x = tensor[b, h, l]` is turned at the angles of position `p = positions[b, l]`:
+    /// its first `r = 2 * cos.shape[1]` channels are taken in pairs `(x₁, x₂)`, as `pairing` says,
+    /// and pair `i` becomes `(x₁ · cos[p, i] − x₂ · sin[p, i], x₂ · cos[p, i] + x₁ · sin[p, i])`.
+    /// The channels past `r` are copied, a partial rotary embedding.
+    ///
+    /// The tables hold the cosines and sines themselves, not a base: every frequency scaling
+    /// (linear, NTK, YaRN, Llama 3) is a different table, built once by the caller. The positions
+    /// are read on the device, so the operation is the same at every position, which a recorded
+    /// graph can replay as a decode step advances.
+    ///
+    /// # Arguments
+    ///
+    /// * `tensor` - Input tensor of shape `[batch_size, num_heads, seq_len, head_dim]`.
+    /// * `cos` - Cosines of shape `[max_positions, rotary_dim / 2]`, in the input's dtype.
+    /// * `sin` - Sines of shape `[max_positions, rotary_dim / 2]`, in the input's dtype.
+    /// * `positions` - Position of each row, of shape `[batch_size, seq_len]`, or `[1, seq_len]`
+    ///   for one shared by every batch entry. Each must be below `max_positions`.
+    /// * `pairing` - Which channels are turned together.
+    ///
+    /// # Returns
+    ///
+    /// A tensor with the same shape and dtype as `tensor`. The pairs are turned in `f32`, or in
+    /// `f64` for an `f64` input, and rounded to the input's dtype once.
+    ///
+    /// The default composes it from tensor operations
+    /// ([rotary_encoding_default](super::rotary::rotary_encoding_default)).
+    fn rotary_encoding(
+        tensor: FloatTensor<B>,
+        cos: FloatTensor<B>,
+        sin: FloatTensor<B>,
+        positions: IntTensor<B>,
+        pairing: RotaryPairing,
+    ) -> FloatTensor<B> {
+        super::rotary::rotary_encoding_default::<B>(tensor, cos, sin, positions, pairing)
     }
 
     /// Linear transformation.

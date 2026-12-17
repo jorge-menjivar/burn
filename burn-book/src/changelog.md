@@ -1425,6 +1425,19 @@ a struct with those fields. ([#6388](https://github.com/tracel-ai/burn/pull/6388
   ([#NNNN](https://github.com/tracel-ai/burn/pull/NNNN))
   [@jorge-menjivar](https://github.com/jorge-menjivar)
 
+#### Rotary encoding
+
+- Add `burn::tensor::module::rotary_encoding`, which turns the heads of a `[batch, heads, seq,
+  head_dim]` tensor by cosine and sine tables at device positions, with `RotaryPairing::Halves`
+  (GPT-NeoX) or `RotaryPairing::Interleaved` (GPT-J), and the `ModuleOps::rotary_encoding` backend
+  hook. Channels past the tables' width are copied. `RotaryEncoding` now calls it instead of a
+  matmul with a sign tensor. The default composes the rotation from tensor operations, and fusion
+  keeps that composition. CubeCL backends without fusion run it as one CubeK kernel.
+  `ModuleOperationIr` gains `RotaryEncoding`, so remote clients and servers must be upgraded
+  together.
+  ([#NNNN](https://github.com/tracel-ai/burn/pull/NNNN))
+  [@jorge-menjivar](https://github.com/jorge-menjivar)
+
 #### Stateful feed-forward activations
 
 Stateful `PositionWiseFeedForward` activations such as PReLU and SwiGLU are now trained and

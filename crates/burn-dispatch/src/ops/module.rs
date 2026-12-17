@@ -389,6 +389,16 @@ impl ModuleOps<Self> for Dispatch {
         B::embedding_backward(weights, output_grad, indices)
     }
 
+    fn rotary_encoding(
+        tensor: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+        positions: IntTensor<Self>,
+        pairing: burn_backend::ops::RotaryPairing,
+    ) -> FloatTensor<Self> {
+        B::rotary_encoding(tensor, cos, sin, positions, pairing)
+    }
+
     fn conv1d(
         x: FloatTensor<Self>,
         weight: FloatTensor<Self>,

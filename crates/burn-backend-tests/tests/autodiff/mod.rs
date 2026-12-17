@@ -82,6 +82,7 @@ mod remainder;
 mod repeat_dim;
 mod reshape;
 mod rms_norm;
+mod rotary_encoding;
 mod round;
 mod select;
 mod sigmoid;

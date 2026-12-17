@@ -22,6 +22,9 @@ pub mod pool;
 /// Module for grid_sample operations
 pub mod grid_sample;
 
+/// Module with rotary position embedding operations.
+pub mod rotary;
+
 mod base;
 
 pub use base::*;
