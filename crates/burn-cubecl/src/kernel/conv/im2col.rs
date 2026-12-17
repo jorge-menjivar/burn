@@ -119,8 +119,8 @@ pub fn conv_im2col_1x1<const N: usize>(
 }
 
 /// Explicit lowering for small dense float filters, including devices without
-/// a compatible accelerated convolution tile. F32 gathers its columns with one
-/// kernel on a GPU, the half types with a slice per tap. Keep the temporary bounded:
+/// a compatible accelerated convolution tile. The columns are gathered with one
+/// kernel on a GPU, and with a slice per tap where that kernel declines. Keep the temporary bounded:
 /// the convolution used by weight-gradient fallback can have a huge filter.
 pub fn conv_im2col<const N: usize>(
     input: CubeTensor,
@@ -609,7 +609,7 @@ fn im2col_matrix<const N: usize>(
     kernel_shape: &[usize],
     options: &ConvOptions<N>,
 ) -> CubeTensor {
-    let input = if input.dtype == DType::F32
+    let input = if matches!(input.dtype, DType::F32 | DType::F16 | DType::BF16)
         && (1..=3).contains(&N)
         && input.client.properties().hardware.num_cpu_cores.is_none()
     {
