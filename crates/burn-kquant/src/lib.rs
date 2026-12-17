@@ -1,0 +1,451 @@
+//! GGUF k-quant weights kept as blocks on the GPU, and the kernels that compute with them.
+//!
+//! A model shipped as a Q4_K_M GGUF stores most of its matrices as Q4_K blocks and the rest as
+//! Q6_K: 4.5 and 6.6 bits a value. Dequantized into f16 they take three to four times the memory,
+//! and every decode step reads all of it. This crate keeps the blocks instead:
+//!
+//! - [`KQuantLinear`] multiplies by a matrix of blocks. One row of activations, a decode step,
+//!   reads each block once and unpacks it in registers. More rows, a prefill, unpack the matrix
+//!   into the activations' type and run the tuned matmul over it, so prompts run at the speed of
+//!   dense weights.
+//! - [`KQuantEmbedding`] looks its tokens up in a table of blocks, unpacking only their rows.
+//!
+//! The blocks are repacked once, as they are read ([`repack`]): their f16 scales become f32 and
+//! Q4_K's six-bit scales and minimums a byte each, so every block takes a whole number of 32-bit
+//! words and the kernels only shift and mask words. A Q4_K block takes 152 bytes where the file
+//! takes 144, a Q6_K block 212 where it takes 210.
+//!
+//! The kernels run on the CubeCL backends, enabled by this crate's feature of the same name as
+//! Burn's (`cuda`, `rocm`, `metal`, `vulkan`, `wgpu`); [`available`] says whether a device has
+//! them. Elsewhere, [`dequantize`] unpacks a tensor on the host, into the dense weights a CPU
+//! build multiplies.
+
+#[cfg(feature = "gpu")]
+mod gpu;
+
+use burn::module::{Module, Param, ParamId};
+use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+use half::f16;
+
+pub use gpu_api::*;
+
+/// Values in a k-quant block.
+pub const QK_K: usize = 256;
+
+/// The k-quant formats this crate keeps as blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// GGUF's Q4_K: eight sub-blocks of 32 four-bit values, each with a six-bit scale and minimum
+    /// under an f16 scale for each. Repacked, words 0–1 are `d` and `dmin` as f32 bits, words
+    /// 2–3 the eight scales and 4–5 the eight minimums, a byte each, least significant first,
+    /// and words 6–37 the 128 bytes of four-bit values as the file has them.
+    Q4K,
+    /// GGUF's Q6_K: sixteen sub-blocks of 16 six-bit values, each with a signed 8-bit scale,
+    /// under an f16 scale. Repacked, words 0–31 are the 128 bytes of low nibbles, words 32–47 the
+    /// 64 bytes of high bit pairs, words 48–51 the sixteen scales and word 52 `d` as f32 bits.
+    Q6K,
+}
+
+impl BlockKind {
+    /// The kind of GGML type id `ggml_type`, as a GGUF tensor names it: 12 for Q4_K, 14 for
+    /// Q6_K, `None` for any other.
+    pub const fn from_ggml_type(ggml_type: u32) -> Option<Self> {
+        match ggml_type {
+            12 => Some(Self::Q4K),
+            14 => Some(Self::Q6K),
+            _ => None,
+        }
+    }
+
+    /// The bytes a block of [`QK_K`] values takes in a GGUF file.
+    pub const fn file_bytes(self) -> usize {
+        match self {
+            Self::Q4K => 144,
+            Self::Q6K => 210,
+        }
+    }
+
+    /// The 32-bit words a repacked block of [`QK_K`] values takes.
+    pub const fn words(self) -> usize {
+        match self {
+            Self::Q4K => 38,
+            Self::Q6K => 53,
+        }
+    }
+
+    /// The kind whose repacked blocks take `words` each.
+    const fn from_words(words: usize) -> Option<Self> {
+        match words {
+            38 => Some(Self::Q4K),
+            53 => Some(Self::Q6K),
+            _ => None,
+        }
+    }
+
+    /// The kind of `words` repacked words holding a `rows × cols` matrix.
+    ///
+    /// # Panics
+    /// If they hold no k-quant matrix of that shape.
+    pub fn of(words: usize, rows: usize, cols: usize) -> Self {
+        let blocks = rows * (cols / QK_K);
+        (blocks > 0 && words.is_multiple_of(blocks))
+            .then(|| Self::from_words(words / blocks))
+            .flatten()
+            .unwrap_or_else(|| panic!("{words} words are no k-quant matrix of {rows} × {cols}"))
+    }
+}
+
+/// `bytes`, a whole tensor stored as `kind` in a GGUF file, repacked into words (see
+/// [`BlockKind`]).
+///
+/// # Panics
+/// If `bytes` is not a whole number of `kind`'s blocks.
+pub fn repack(kind: BlockKind, bytes: &[u8]) -> Vec<u32> {
+    assert!(
+        bytes.len().is_multiple_of(kind.file_bytes()),
+        "{} bytes are no whole number of {kind:?} blocks",
+        bytes.len()
+    );
+    let word = |b: &[u8; 4]| u32::from_le_bytes(*b);
+    let mut words = Vec::with_capacity(bytes.len() / kind.file_bytes() * kind.words());
+    match kind {
+        BlockKind::Q4K => {
+            for block in bytes.as_chunks::<144>().0 {
+                let scales = &block[4..16];
+                let (mut sc, mut m) = ([0u8; 8], [0u8; 8]);
+                for j in 0..8 {
+                    (sc[j], m[j]) = scale_min_k4(j, scales);
+                }
+                words.push(half_at(block, 0).to_bits());
+                words.push(half_at(block, 2).to_bits());
+                let (sc, m) = (sc.as_chunks::<4>().0, m.as_chunks::<4>().0);
+                words.extend([word(&sc[0]), word(&sc[1]), word(&m[0]), word(&m[1])]);
+                words.extend(block[16..].as_chunks::<4>().0.iter().map(word));
+            }
+        }
+        BlockKind::Q6K => {
+            for block in bytes.as_chunks::<210>().0 {
+                words.extend(block[..208].as_chunks::<4>().0.iter().map(word));
+                words.push(half_at(block, 208).to_bits());
+            }
+        }
+    }
+    words
+}
+
+/// `bytes`, a whole tensor stored as `kind` in a GGUF file, dequantized on the host as ggml
+/// dequantizes it.
+///
+/// # Panics
+/// If `bytes` is not a whole number of `kind`'s blocks.
+pub fn dequantize(kind: BlockKind, bytes: &[u8]) -> Vec<f32> {
+    assert!(
+        bytes.len().is_multiple_of(kind.file_bytes()),
+        "{} bytes are no whole number of {kind:?} blocks",
+        bytes.len()
+    );
+    let mut out = vec![0f32; bytes.len() / kind.file_bytes() * QK_K];
+    let outs = out.as_chunks_mut::<QK_K>().0.iter_mut();
+    match kind {
+        BlockKind::Q4K => {
+            for (block, out) in bytes.as_chunks::<144>().0.iter().zip(outs) {
+                q4k_block(block, out);
+            }
+        }
+        BlockKind::Q6K => {
+            for (block, out) in bytes.as_chunks::<210>().0.iter().zip(outs) {
+                q6k_block(block, out);
+            }
+        }
+    }
+    out
+}
+
+/// The little-endian f16 at `at`, widened.
+fn half_at(bytes: &[u8], at: usize) -> f32 {
+    f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32()
+}
+
+/// The scale and minimum of sub-block `j` of a Q4_K block: the first four in the low six bits of
+/// bytes 0–3 and 4–7, the last four split between the nibbles of bytes 8–11 and the top two bits
+/// of bytes 0–7.
+fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// One Q4_K block. Each run of 64 values is two sub-blocks: the low nibbles of 32 bytes, then
+/// their high nibbles.
+fn q4k_block(block: &[u8; 144], out: &mut [f32; QK_K]) {
+    let d = half_at(block, 0);
+    let min = half_at(block, 2);
+    let scales = &block[4..16];
+    let runs = block[16..].as_chunks::<32>().0.iter();
+    for (run, (quants, out)) in runs.zip(out.as_chunks_mut::<64>().0).enumerate() {
+        let (sc, m) = scale_min_k4(2 * run, scales);
+        let (d1, m1) = (d * f32::from(sc), min * f32::from(m));
+        let (sc, m) = scale_min_k4(2 * run + 1, scales);
+        let (d2, m2) = (d * f32::from(sc), min * f32::from(m));
+        let (low, high) = out.split_at_mut(32);
+        for ((q, low), high) in quants.iter().zip(low).zip(high) {
+            *low = d1 * f32::from(q & 0xF) - m1;
+            *high = d2 * f32::from(q >> 4) - m2;
+        }
+    }
+}
+
+/// One Q6_K block. Each half of 128 values takes 64 low-nibble bytes, 32 high-pair bytes and
+/// eight scales.
+fn q6k_block(block: &[u8; 210], out: &mut [f32; QK_K]) {
+    let d = half_at(block, 208);
+    for (half, out) in out.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        let ql = &block[64 * half..64 * half + 64];
+        let qh = &block[128 + 32 * half..128 + 32 * half + 32];
+        let sc = &block[192 + 8 * half..192 + 8 * half + 8];
+        let scale = |i: usize| f32::from(sc[i].cast_signed());
+        for l in 0..32 {
+            let is = l / 16;
+            let six = |low: u8, shift: u8| {
+                let q = (low | (((qh[l] >> shift) & 3) << 4)).cast_signed() - 32;
+                f32::from(q)
+            };
+            out[l] = d * scale(is) * six(ql[l] & 0xF, 0);
+            out[l + 32] = d * scale(is + 2) * six(ql[l + 32] & 0xF, 2);
+            out[l + 64] = d * scale(is + 4) * six(ql[l] >> 4, 4);
+            out[l + 96] = d * scale(is + 6) * six(ql[l + 32] >> 4, 6);
+        }
+    }
+}
+
+/// A `rows × cols` matrix's repacked words as a one-dimensional `u32` tensor on `device`.
+fn words_tensor(words: Vec<u32>, device: &Device) -> Tensor<1, Int> {
+    let len = words.len();
+    Tensor::from_data(TensorData::new(words, [len]), (device, DType::U32))
+}
+
+/// A bias-free linear layer whose weight is a matrix of k-quant blocks, as a GGUF stores a
+/// `[d_output, d_input]` weight: `d_output` rows of `d_input` values.
+#[derive(Module, Debug)]
+pub struct KQuantLinear {
+    /// The repacked words, `u32`.
+    pub blocks: Param<Tensor<1, Int>>,
+    /// The size of each input sample.
+    pub d_input: usize,
+    /// The size of each output sample.
+    pub d_output: usize,
+}
+
+impl KQuantLinear {
+    /// The layer whose weight is `bytes`, a GGUF tensor of `kind` holding `d_output` rows of
+    /// `d_input` values, on `device`.
+    ///
+    /// # Panics
+    /// If `d_input` is no multiple of [`QK_K`], or `bytes` is not `kind`'s blocks of that
+    /// matrix.
+    pub fn from_gguf(
+        kind: BlockKind,
+        bytes: &[u8],
+        d_output: usize,
+        d_input: usize,
+        device: &Device,
+    ) -> Self {
+        Self::from_words(repack(kind, bytes), d_output, d_input, device)
+    }
+
+    /// The layer whose weight is `words`, repacked blocks (see [`repack`]) holding `d_output`
+    /// rows of `d_input` values, on `device`.
+    ///
+    /// # Panics
+    /// If `d_input` is no multiple of [`QK_K`], or `words` are no k-quant matrix of that shape.
+    pub fn from_words(words: Vec<u32>, d_output: usize, d_input: usize, device: &Device) -> Self {
+        assert!(
+            d_input.is_multiple_of(QK_K),
+            "a row of {d_input} values is no whole number of blocks"
+        );
+        BlockKind::of(words.len(), d_output, d_input);
+        Self {
+            blocks: Param::initialized(ParamId::new(), words_tensor(words, device)),
+            d_input,
+            d_output,
+        }
+    }
+
+    /// `xs` (…, `d_input`) times the weight's transpose: (…, `d_output`), in `xs`'s type.
+    ///
+    /// # Panics
+    /// If the device has no k-quant kernels (see [`available`]).
+    pub fn forward<const D: usize>(&self, xs: Tensor<D>) -> Tensor<D> {
+        let dims = xs.dims();
+        let rows: usize = dims[..D - 1].iter().product();
+        let xs = xs.reshape([rows, self.d_input]);
+        let out = if rows == 1 {
+            matvec(xs, self.blocks.val(), self.d_output)
+        } else {
+            // The whole matrix, unpacked into a temporary the tuned matmul reads as it reads a
+            // dense weight.
+            let dtype = xs.dtype();
+            let weight = dequantize_all(self.blocks.val(), self.d_output, self.d_input, dtype);
+            xs.matmul(weight.transpose())
+        };
+        let mut shape = dims;
+        shape[D - 1] = self.d_output;
+        out.reshape(shape)
+    }
+}
+
+/// A token embedding whose table is a matrix of k-quant blocks: `vocab` rows of `hidden` values.
+#[derive(Module, Debug)]
+pub struct KQuantEmbedding {
+    /// The repacked words, `u32`.
+    pub blocks: Param<Tensor<1, Int>>,
+    /// The number of rows.
+    pub vocab: usize,
+    /// The size of each row.
+    pub hidden: usize,
+    /// What the rows are unpacked into.
+    #[module(skip)]
+    pub dtype: DType,
+}
+
+impl KQuantEmbedding {
+    /// The table `bytes`, a GGUF tensor of `kind` holding `vocab` rows of `hidden` values, on
+    /// `device`, its rows unpacked into `dtype`.
+    ///
+    /// # Panics
+    /// If `hidden` is no multiple of [`QK_K`], or `bytes` is not `kind`'s blocks of that matrix.
+    pub fn from_gguf(
+        kind: BlockKind,
+        bytes: &[u8],
+        vocab: usize,
+        hidden: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Self {
+        Self::from_words(repack(kind, bytes), vocab, hidden, dtype, device)
+    }
+
+    /// The table `words`, repacked blocks (see [`repack`]) holding `vocab` rows of `hidden`
+    /// values, on `device`, its rows unpacked into `dtype`.
+    ///
+    /// # Panics
+    /// If `hidden` is no multiple of [`QK_K`], or `words` are no k-quant matrix of that shape.
+    pub fn from_words(
+        words: Vec<u32>,
+        vocab: usize,
+        hidden: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Self {
+        assert!(
+            hidden.is_multiple_of(QK_K),
+            "a row of {hidden} values is no whole number of blocks"
+        );
+        BlockKind::of(words.len(), vocab, hidden);
+        Self {
+            blocks: Param::initialized(ParamId::new(), words_tensor(words, device)),
+            vocab,
+            hidden,
+            dtype,
+        }
+    }
+
+    /// The rows of `ids` (B, L): (B, L, `hidden`).
+    ///
+    /// # Panics
+    /// If the device has no k-quant kernels (see [`available`]).
+    pub fn forward(&self, ids: Tensor<2, Int>) -> Tensor<3> {
+        let [b, l] = ids.dims();
+        let rows = dequantize_rows(
+            self.blocks.val(),
+            ids.reshape([b * l]),
+            self.vocab,
+            self.hidden,
+            self.dtype,
+        );
+        rows.reshape([b, l, self.hidden])
+    }
+}
+
+#[cfg(feature = "gpu")]
+mod gpu_api {
+    use burn::backend::DispatchDevice;
+    use burn::tensor::{DType, Device, Int, Tensor};
+
+    /// Whether `device` runs the k-quant kernels: a device of a CubeCL GPU runtime, any this
+    /// build of Burn has (this crate's backend features enable theirs). Not the CubeCL CPU
+    /// runtime, which this crate does not run its kernels on.
+    pub fn available(device: &Device) -> bool {
+        matches!(device.as_dispatch(), DispatchDevice::Cube(device)
+            if device.runtime() != cubecl::RuntimeId::Cpu)
+    }
+
+    /// `x` (1, k) times the transpose of `blocks`, repacked words holding an `n × k` matrix:
+    /// (1, n), in `x`'s type.
+    pub fn matvec(x: Tensor<2>, blocks: Tensor<1, Int>, n: usize) -> Tensor<2> {
+        crate::gpu::matvec(x, blocks, n)
+    }
+
+    /// Rows `ids` of `blocks`, repacked words holding an `n × k` matrix, unpacked into `dtype`:
+    /// (len, k).
+    pub fn dequantize_rows(
+        blocks: Tensor<1, Int>,
+        ids: Tensor<1, Int>,
+        n: usize,
+        k: usize,
+        dtype: DType,
+    ) -> Tensor<2> {
+        crate::gpu::rows(blocks, ids, n, k, dtype)
+    }
+
+    /// All of `blocks`, repacked words holding an `n × k` matrix, unpacked into `dtype`: (n, k).
+    pub fn dequantize_all(blocks: Tensor<1, Int>, n: usize, k: usize, dtype: DType) -> Tensor<2> {
+        crate::gpu::dequantize(blocks, n, k, dtype)
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+mod gpu_api {
+    use burn::tensor::{DType, Device, Int, Tensor};
+
+    const NO_KERNELS: &str = "burn-kquant was built without a GPU backend feature";
+
+    /// Whether `device` runs the k-quant kernels: never, without a GPU backend feature.
+    pub fn available(_device: &Device) -> bool {
+        false
+    }
+
+    /// `x` (1, k) times the transpose of `blocks`. Without a GPU backend feature: panics.
+    pub fn matvec(_x: Tensor<2>, _blocks: Tensor<1, Int>, _n: usize) -> Tensor<2> {
+        panic!("{NO_KERNELS}")
+    }
+
+    /// Rows `ids` of `blocks`, unpacked. Without a GPU backend feature: panics.
+    pub fn dequantize_rows(
+        _blocks: Tensor<1, Int>,
+        _ids: Tensor<1, Int>,
+        _n: usize,
+        _k: usize,
+        _dtype: DType,
+    ) -> Tensor<2> {
+        panic!("{NO_KERNELS}")
+    }
+
+    /// All of `blocks`, unpacked. Without a GPU backend feature: panics.
+    pub fn dequantize_all(
+        _blocks: Tensor<1, Int>,
+        _n: usize,
+        _k: usize,
+        _dtype: DType,
+    ) -> Tensor<2> {
+        panic!("{NO_KERNELS}")
+    }
+}
+
+#[cfg(test)]
+mod tests;
