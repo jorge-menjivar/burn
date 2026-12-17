@@ -16,6 +16,8 @@ into f16, which takes three to four times the memory:
 - `norm_rope` normalizes and rotates the query and key heads of a Qwen3 layer in one kernel, cubek's
   rotary embedding routine with its RMS norm stage. `norm_rope_fused` says whether it runs as one
   kernel; otherwise it is Burn's `rms_norm` then `rotary_encoding`.
+- `rms_norm` is Burn's `rms_norm` as one launch of cubek's tuned routine, under fusion too, where
+  Burn keeps the norm composed so that it fuses with its neighbours.
 
 The kernels are a backend extension, so they join the fusion stream like any other operation.
 They run on the CubeCL GPU backends. `available(device)` says whether a device has them.

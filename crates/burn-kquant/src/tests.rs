@@ -588,4 +588,48 @@ mod gpu {
             }
         }
     }
+
+    /// One kernel normalizes as Burn's `rms_norm` does: a decode step's hidden state, a prompt's,
+    /// and its heads under leading dimensions, in f32 and in f16.
+    #[test]
+    fn the_rms_norm_kernel_is_burns_rms_norm() {
+        let device = device();
+        let mut rng = Rng(0x0005_eed6);
+        let mut uniform = |n: usize, low: f32, high: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| low + (high - low) * f32::from(rng.byte()) / 255.0)
+                .collect()
+        };
+        for dtype in [DType::F32, DType::F16] {
+            for [batch, rows, dim] in [[1, 1, 1024], [1, 9, 1024], [3, 16, 128]] {
+                let x = Tensor::<3>::from_data(
+                    TensorData::new(uniform(batch * rows * dim, -2.0, 2.0), [batch, rows, dim]),
+                    &device,
+                )
+                .cast(dtype);
+                let gamma =
+                    Tensor::<1>::from_data(TensorData::new(uniform(dim, 0.5, 1.5), [dim]), &device)
+                        .cast(dtype);
+                let fused = rms_norm(x.clone(), gamma.clone(), 1e-6);
+                let composed = burn::tensor::module::rms_norm(x, gamma, 1e-6);
+                let got = fused
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let want = composed
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let tolerance = if dtype == DType::F16 { 1e-2 } else { 1e-4 };
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tolerance * w.abs().max(1.0),
+                        "{dtype:?} [{batch}, {rows}, {dim}], {i}: {g} {w}"
+                    );
+                }
+            }
+        }
+    }
 }

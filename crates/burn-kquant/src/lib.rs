@@ -12,6 +12,8 @@
 //! - [`norm_rope`] normalizes and rotates the query and key heads of a Qwen3 layer in one kernel,
 //!   cubek's rotary embedding routine with its RMS norm stage. Burn's `rotary_encoding` op has no
 //!   norm stage, so this crate reaches the routine through its backend extension.
+//! - [`rms_norm`] is Burn's `rms_norm` as one launch of cubek's tuned routine, under fusion too,
+//!   where Burn keeps the norm composed for its fused kernels.
 //!
 //! The blocks are repacked once, as they are read ([`repack`]): their f16 scales become f32 and
 //! Q4_K's six-bit scales and minimums a byte each, so every block takes a whole number of 32-bit
@@ -495,6 +497,18 @@ mod gpu_api {
         }
         crate::norm_rope_composed(x, weight, epsilon, cos, sin, positions)
     }
+
+    /// `x` over the root mean square of its last dimension, plus `epsilon`, times `gamma` (d), as
+    /// Burn's `rms_norm` computes it. On a device that runs the kernels it is one launch of
+    /// cubek's tuned RMS-norm routine, under fusion too, where Burn's `rms_norm` stays composed so
+    /// it fuses with its neighbours. Burn's `rms_norm` elsewhere.
+    pub fn rms_norm<const D: usize>(x: Tensor<D>, gamma: Tensor<1>, epsilon: f64) -> Tensor<D> {
+        if available(&x.device()) {
+            #[allow(clippy::cast_possible_truncation)]
+            return crate::gpu::rms_norm(x, gamma, epsilon as f32);
+        }
+        burn::tensor::module::rms_norm(x, gamma, epsilon)
+    }
 }
 
 /// [`norm_rope`] as Burn's ops: `rms_norm`, by a weight of ones then the heads' rows where there
@@ -590,6 +604,12 @@ mod gpu_api {
         positions: Tensor<2, Int>,
     ) -> Tensor<4> {
         crate::norm_rope_composed(x, weight, epsilon, cos, sin, positions)
+    }
+
+    /// `x` over the root mean square of its last dimension, plus `epsilon`, times `gamma`: Burn's
+    /// `rms_norm`, without a GPU backend feature.
+    pub fn rms_norm<const D: usize>(x: Tensor<D>, gamma: Tensor<1>, epsilon: f64) -> Tensor<D> {
+        burn::tensor::module::rms_norm(x, gamma, epsilon)
     }
 }
 

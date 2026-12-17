@@ -110,6 +110,25 @@ pub trait KQuantBackend: burn::backend::Backend {
         positions: IntTensor<Self>,
         epsilon: f32,
     ) -> FloatTensor<Self>;
+
+    /// `x` over the root mean square of its last dimension, plus `epsilon`, times `gamma` (d), as
+    /// Burn's `rms_norm` computes it: one launch of cubek's tuned RMS-norm routine, Burn's own
+    /// composition where the routine does not take the operands.
+    #[fusion(dtype = x, shape = x)]
+    fn kq_rms_norm(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        epsilon: f32,
+    ) -> FloatTensor<Self>;
+}
+
+/// See [`KQuantBackend::kq_rms_norm`].
+pub(crate) fn rms_norm<const D: usize>(x: Tensor<D>, gamma: Tensor<1>, epsilon: f32) -> Tensor<D> {
+    Tensor::from_dispatch(<Dispatch as KQuantBackend>::kq_rms_norm(
+        x.into_dispatch(),
+        gamma.into_dispatch(),
+        epsilon,
+    ))
 }
 
 /// Whether cubek's rotary embedding routine, with its norm stage, takes these operands on
@@ -393,6 +412,14 @@ impl KQuantBackend for CubeBackend {
         };
         let out = burn_cubecl::kernel::rope::launch_tuned(call, &device, GroupPriority::DEFAULT);
         CubeTensor::new(client, out.handle, *out.metadata, device, dtype)
+    }
+
+    fn kq_rms_norm(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        epsilon: f32,
+    ) -> FloatTensor<Self> {
+        burn_cubecl::kernel::rms_norm::rms_norm(x, gamma, f64::from(epsilon))
     }
 }
 
