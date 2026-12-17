@@ -216,6 +216,62 @@ mod cube {
         }
     }
 
+    /// A tensor allocated between replays survives them, as a decode step's fresh upload of its
+    /// token and position does: no replay writes memory the device may hand to anyone else
+    /// between replays, a graph's intermediates included. Two graphs whose closures go through
+    /// intermediates are captured, so the second one's are carved while the first one pins the
+    /// memory its own took. Then small tensors are uploaded between replays, round after round,
+    /// and every one still alive is checked after each pair of replays.
+    #[test]
+    #[serial]
+    fn a_tensor_allocated_between_replays_survives_them() {
+        const SIDE: usize = 64;
+        const ROUNDS: i32 = 32;
+        const LIVE: usize = 8;
+        let device = Device::default();
+        // Each entry 1/SIDE, so the matrix squares to itself and the chain keeps it.
+        let first_in = TestTensor::<2>::ones([SIDE, SIDE], &device).div_scalar(SIDE as f32);
+        let second_in = TestTensor::<2>::ones([SIDE, SIDE], &device).div_scalar(SIDE as f32);
+        let chain = |input: &TestTensor<2>, links: usize| {
+            let mut product = input.clone();
+            for _ in 0..links {
+                product = product.matmul(input.clone());
+            }
+            product.sum_dim(1)
+        };
+        let mut first = burn_tensor::capture(&device, || chain(&first_in, 3));
+        let mut second = burn_tensor::capture(&device, || chain(&second_in, 2));
+        assert!(first.is_hardware(), "{:?}", first.capture_error());
+        assert!(second.is_hardware(), "{:?}", second.capture_error());
+
+        let mut alive: Vec<([i32; 2], TestTensorInt<1>)> = Vec::new();
+        for round in 0..ROUNDS {
+            if alive.len() == LIVE {
+                alive.remove(0);
+            }
+            let values = [round, 1000 + round];
+            alive.push((values, TestTensorInt::<1>::from_data(values, &device)));
+            // Safety: the closures own clones of their inputs, and every upload, replay and read
+            // runs sequentially on this thread.
+            let first_out = unsafe { first.replay() }.clone();
+            let second_out = unsafe { second.replay() }.clone();
+            for (values, tensor) in &alive {
+                assert_eq!(
+                    tensor.clone().into_data().to_vec::<i32>().unwrap(),
+                    values.to_vec(),
+                    "round {round}: a replay wrote over a tensor uploaded between replays"
+                );
+            }
+            for (graph, out) in [("first", first_out), ("second", second_out)] {
+                let out = out.into_data().to_vec::<FloatElem>().unwrap();
+                assert!(
+                    out.iter().all(|value| (value - 1.0).abs() < 1e-3),
+                    "round {round}: the {graph} graph's output holds {out:?}"
+                );
+            }
+        }
+    }
+
     /// A rejected capture reports the error and returns the output of the eager rerun.
     #[test]
     #[serial]
