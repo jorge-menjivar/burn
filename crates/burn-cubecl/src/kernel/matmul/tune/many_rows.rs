@@ -1,7 +1,7 @@
 use super::base::{MatmulAutotuneGroups, MatmulTunables, RoutineIdentity, candidate_list};
 use super::candidate::MatmulTuneCandidate;
 use super::packed_candidate::MatmulPackedTuneCandidate;
-use super::{floor, roofline};
+use super::{floor, roofline, staged_unit};
 use crate::tune::Predictor;
 use cubek::matmul::kernels::{
     CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
@@ -22,7 +22,7 @@ pub(super) fn candidates(predictor: Predictor, groups: MatmulAutotuneGroups) -> 
     let hw = predictor.hardware().clone();
     let mut autotune = candidate_list();
     let microkernel = autotune.group("microkernel", groups.many_rows);
-    autotune
+    let autotune = autotune
         .bounded(roofline::many_rows)
         .identified(
             &microkernel,
@@ -112,7 +112,17 @@ pub(super) fn candidates(predictor: Predictor, groups: MatmulAutotuneGroups) -> 
             ),
             RoutineIdentity::new,
             MatmulPackedTuneCandidate::launch,
-        )
-        .floor(floor::decoded(&hw))
-        .finish()
+        );
+    // Without a matrix instruction the cube staged routines decline every float product, and the
+    // unit routine left reads its operands straight from global memory; the staged unit routines
+    // of the multi-level architecture win those products by several times (`staged_unit`).
+    let autotune = match hw.offers_matrix_instruction() {
+        true => autotune,
+        false => staged_unit::candidates()
+            .into_iter()
+            .fold(autotune, |autotune, tunable| {
+                autotune.candidate_after(&microkernel, tunable)
+            }),
+    };
+    autotune.floor(floor::decoded(&hw)).finish()
 }
