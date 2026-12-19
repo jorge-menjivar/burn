@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -361,7 +360,7 @@ impl GgufFile {
             ))
         })?;
         let mut bytes = vec![0; usize::try_from(len).map_err(|e| invalid(e.to_string()))?];
-        self.file.read_exact_at(&mut bytes, tensor.offset)?;
+        read_exact_at(&self.file, &mut bytes, tensor.offset)?;
         Ok(bytes)
     }
 }
@@ -470,8 +469,11 @@ impl Gguf {
         let row = len / count as u64;
         let mut bytes =
             vec![0; usize::try_from(row * rows.len() as u64).map_err(|e| invalid(e.to_string()))?];
-        file.file
-            .read_exact_at(&mut bytes, info.offset + row * rows.start as u64)?;
+        read_exact_at(
+            &file.file,
+            &mut bytes,
+            info.offset + row * rows.start as u64,
+        )?;
         Ok((info.clone(), bytes))
     }
 
@@ -691,6 +693,32 @@ impl GgufBlocks {
         if let Ok(mut first) = self.error.lock() {
             first.get_or_insert(err);
         }
+    }
+}
+
+/// Fill `buf` from `offset` in `file`. At that offset rather than the file's cursor, so that
+/// threads reading one file need not take turns.
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+    // Windows has only the read itself, which may return fewer bytes than asked for.
+    #[cfg(windows)]
+    {
+        let (mut buf, mut offset) = (buf, offset);
+        while !buf.is_empty() {
+            match std::os::windows::fs::FileExt::seek_read(file, buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1451,6 +1479,25 @@ mod tests {
 
         let missing = dir.join("missing.gguf");
         assert!(err(&missing).contains("missing.gguf"), "{}", err(&missing));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_at_an_offset_and_refuses_to_read_past_the_end() {
+        let dir = temp_dir("read-at");
+        let path = dir.join("bytes");
+        let data: Vec<u8> = (0..=255).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut buf = [0; 16];
+        read_exact_at(&file, &mut buf, 100).unwrap();
+        assert_eq!(buf[..], data[100..116]);
+        // Out of order: no cursor is involved.
+        read_exact_at(&file, &mut buf, 3).unwrap();
+        assert_eq!(buf[..], data[3..19]);
+        let past = read_exact_at(&file, &mut buf, 250).unwrap_err();
+        assert_eq!(past.kind(), io::ErrorKind::UnexpectedEof);
+        drop(file);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
