@@ -29,6 +29,7 @@ mod floor;
 mod many_rows;
 mod packed_candidate;
 mod roofline;
+mod staged_unit;
 #[cfg(test)]
 mod tests;
 
